@@ -57,8 +57,6 @@ export class Motion {
   static readonly PUSH_IN: number = 28;
   /** 同层切换（tab）只做纵向微动，不做横向 */
   static readonly TAB_RISE: number = 10;
-  /** 换层时的轻微缩放，给"更深一层"的空间暗示 */
-  static readonly PUSH_SCALE: number = 0.985;
   /**
    * 上层页面覆盖时，下层页面压暗到的不透明度。
    * 只压暗、不位移——上层有两种进入方向（纵向模态 / 横向推入），
@@ -108,5 +106,23 @@ export class Motion {
   /** 拖拽取消、弹回原位：轻微回弹，像卡片被松手吸回去 */
   static modalSnapBack(): AnimateParam {
     return { curve: curves.springMotion(0.3, 0.9) };
+  }
+
+  /**
+   * 拖拽离手后的弹簧，显式继承松手瞬间的速度（鸿蒙动效规范：离手用 spring 并继承速度）。
+   *
+   * 为什么不用 springMotion：拖拽期间 dragY 是每帧直接赋值、不在动画里，
+   * springMotion 的「继承上一动画速度」拿不到手速，松手会先顿一下再回弹。
+   * interpolatingSpring 能显式传初速，实现「快速下抛顺势走、慢速则被吸回」的跟手感。
+   *
+   * @param velocity 归一化速度 = 松手实际速度 ÷ 属性改变量（px/s ÷ vp，符号随方向）。
+   *                 传 0 时退化为普通回弹。
+   */
+  static modalSpring(velocity: number): AnimateParam {
+    // 钳制归一化初速：极快甩动时 vy/d 可能很大，不封顶会让弹簧剧烈过冲、页面抖一下。
+    // 6 表示初速约为「走完整个属性改变量所需基准速度」的 6 倍，已足够表达"快速甩出"。
+    const v: number = Math.max(-6, Math.min(6, isFinite(velocity) ? velocity : 0));
+    // mass 1 / stiffness 200 / damping 22 ≈ 临界阻尼略偏下，收尾稳、几乎不来回晃
+    return { curve: curves.interpolatingSpring(v, 1, 200, 22) };
   }
 }

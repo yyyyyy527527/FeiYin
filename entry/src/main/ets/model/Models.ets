@@ -242,6 +242,8 @@ export interface AppSettings {
   radio?: boolean;
   /** 播放上报：把正在播放 / 已听够 提交给服务器（scrobble）。默认开启 */
   scrobble?: boolean;
+  /** 智能随机：随机播放时收藏的歌优先、最近听过的靠后。老版本没有这个字段，默认开启 */
+  smartShuffle?: boolean;
   /** 播放页外观。老版本没有这个字段，按经典玻璃版处理 */
   playerSkin?: PlayerSkin;
 }
@@ -289,6 +291,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   songsSort: 'default',
   radio: true,
   scrobble: true,
+  smartShuffle: true,
   playerSkin: 'classic',
 };
 

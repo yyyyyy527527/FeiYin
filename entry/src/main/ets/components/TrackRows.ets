@@ -4,6 +4,131 @@ import { APP_FONT } from '../utils/Fonts';
 import { Theme, Fmt } from '../utils/Theme';
 
 /**
+ * 收藏红心（带动效）。
+ *
+ * 收藏瞬间：图标先瞬时缩到 0.55，再用过冲弹簧弹回 1（pop 手感），
+ * 同时一圈红色涟漪从心形向外扩散淡出；取消收藏只做轻微回缩。
+ * 列表行与播放页共用，保证两处手感一致。
+ *
+ * 涟漪/pop 都用 animateTo 显式驱动而不是 .animation 隐式动画：
+ * pop 需要「先瞬时缩小、再弹簧弹回」两段节奏，隐式动画做不到。
+ */
+@Component
+export struct FavHeart {
+  @StorageProp('isDark') private isDark: boolean = true;
+  /** 收藏态：@Watch 捕获变化驱动动画 */
+  @Prop @Watch('onLikedChange') liked: boolean = false;
+  /** 图标边长（vp）；命中区固定为边长的 2 倍，缝隙也好点 */
+  @Prop iconSize: number = 20;
+  /** true=用主题双色图标（列表），false=单色图标 + fillColor（播放页） */
+  @Prop themeIcons: boolean = true;
+  /** themeIcons=false 时的着色：收藏/未收藏 */
+  @Prop fillLiked: string = '#E8606E';
+  @Prop fillUnliked: string = '#CBD7E7';
+  onToggle: () => void = () => {};
+
+  @State private popScale: number = 1;
+  @State private ripScale: number = 0.4;
+  @State private ripOpacity: number = 0;
+  private popTimer: number = -1;
+  private ripTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.popTimer !== -1) {
+      clearTimeout(this.popTimer);
+      this.popTimer = -1;
+    }
+    if (this.ripTimer !== -1) {
+      clearTimeout(this.ripTimer);
+      this.ripTimer = -1;
+    }
+  }
+
+  private onLikedChange(): void {
+    // 动画中途快速连点：先作废上一轮的延时回调，避免两次动画叠在一起
+    if (this.popTimer !== -1) {
+      clearTimeout(this.popTimer);
+      this.popTimer = -1;
+    }
+    if (this.ripTimer !== -1) {
+      clearTimeout(this.ripTimer);
+      this.ripTimer = -1;
+    }
+    if (this.liked) {
+      // 第一段：瞬时缩小（不进 animateTo，下一帧直接落位）
+      this.popScale = 0.55;
+      // 第二段：过冲弹簧弹回，多余动能让它先冲过 1 再回落，就是「pop」
+      this.popTimer = setTimeout(() => {
+        this.popTimer = -1;
+        this.getUIContext().animateTo({
+          duration: 420,
+          curve: curves.springMotion(0.30, 1.45)
+        }, () => {
+          this.popScale = 1;
+        });
+      }, 16);
+      // 涟漪：瞬时出现在 0.4 倍，再 0.6s 扩散到 1.9 倍同时淡出
+      this.ripScale = 0.4;
+      this.ripOpacity = 0.75;
+      this.ripTimer = setTimeout(() => {
+        this.ripTimer = -1;
+        this.getUIContext().animateTo({
+          duration: 600,
+          curve: Curve.EaseOut
+        }, () => {
+          this.ripScale = 1.9;
+          this.ripOpacity = 0;
+        });
+      }, 16);
+    } else {
+      // 取消收藏：轻微回缩一下就回位，不抢戏
+      this.getUIContext().animateTo({ duration: 140, curve: Curve.Friction }, () => {
+        this.popScale = 0.88;
+      });
+      this.popTimer = setTimeout(() => {
+        this.popTimer = -1;
+        this.getUIContext().animateTo({ duration: 160, curve: Curve.Friction }, () => {
+          this.popScale = 1;
+        });
+      }, 140);
+    }
+  }
+
+  build() {
+    Stack() {
+      // 涟漪圈：只做视觉，不参与命中
+      Column()
+        .width(this.iconSize * 2.2)
+        .height(this.iconSize * 2.2)
+        .borderRadius(999)
+        .border({ width: 1.6, color: '#E8606E' })
+        .scale({ x: this.ripScale, y: this.ripScale })
+        .opacity(this.ripOpacity)
+        .hitTestBehavior(HitTestMode.None)
+
+      if (this.themeIcons) {
+        // 主题双色图标自带颜色，不能套 fillColor（会盖掉资源本身的配色）
+        Image(this.liked
+          ? (this.isDark ? $r('app.media.ic_heart_f') : $r('app.media.ic_heart_f_d'))
+          : (this.isDark ? $r('app.media.ic_heart') : $r('app.media.ic_heart_d')))
+          .width(this.iconSize).height(this.iconSize)
+          .scale({ x: this.popScale, y: this.popScale })
+      } else {
+        // 单色模板图标：播放页用，颜色由调用方指定
+        Image(this.liked ? $r('app.media.ic_heart_f') : $r('app.media.ic_heart'))
+          .width(this.iconSize).height(this.iconSize)
+          .fillColor(this.liked ? this.fillLiked : this.fillUnliked)
+          .scale({ x: this.popScale, y: this.popScale })
+      }
+    }
+    .width(this.iconSize * 2)
+    .height(this.iconSize * 2)
+    .alignContent(Alignment.Center)
+    .onClick(() => { this.onToggle(); })
+  }
+}
+
+/**
  * 列表行的三种展示形态（专辑格、歌曲行、首页网格歌曲格）。
  *
  * 单独拆出来的原因：SubsonicLibrary.ets 已经三千多行，
@@ -18,6 +143,8 @@ export struct AlbumCell {
   @Prop coverUrl: string;
   /** 紧凑模式：四列小封面用，字号与圆角同步收一档 */
   @Prop compact: boolean = false;
+  /** 按下态：封面格轻微缩放回弹（2.6.35） */
+  @State private pressed: boolean = false;
 
   build() {
     Column() {
@@ -27,6 +154,7 @@ export struct AlbumCell {
           .aspectRatio(1)
           .borderRadius(this.compact ? 7 : 10)
           .objectFit(ImageFit.Cover)
+          .shadow(Theme.cardShadow(this.isDark))
       } else {
         Column() {
           Image($r('app.media.app_icon')).width(32).height(32)
@@ -36,6 +164,7 @@ export struct AlbumCell {
         .borderRadius(this.compact ? 7 : 10)
         .backgroundColor(Theme.surfaceAlt(this.isDark))
         .justifyContent(FlexAlign.Center)
+        .shadow(Theme.cardShadow(this.isDark))
       }
       Text(this.album.name)
         .fontSize(this.compact ? 11 : 12).fontFamily(APP_FONT).fontColor(Theme.text(this.isDark))
@@ -52,6 +181,18 @@ export struct AlbumCell {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+    // 2.6.35：专辑格按下缩放回弹（没有底色反馈的格子，缩放就是唯一的按压反馈）
+    .scale({ x: this.pressed ? 0.95 : 1, y: this.pressed ? 0.95 : 1 })
+    .animation(this.pressed
+      ? { duration: 0 }
+      : { curve: curves.springMotion(0.28, 0.9) })
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) {
+        this.pressed = true;
+      } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+        this.pressed = false;
+      }
+    })
   }
 }
 
@@ -113,14 +254,13 @@ export struct SongRow {
       }
 
       if (this.showLike) {
-        Image(this.liked ?
-          (this.isDark ? $r('app.media.ic_heart_f') : $r('app.media.ic_heart_f_d')) :
-          (this.isDark ? $r('app.media.ic_heart') : $r('app.media.ic_heart_d')))
-          .width(20).height(20)
-          .margin({ left: 12 })
-          // 图标只有 20，热区放大到 40，避免点在缝隙里没反应
-          .responseRegion({ x: -10, y: -10, width: 40, height: 40 })
-          .onClick(() => { this.onToggleLike(); })
+        // 图标只有 20，组件自身命中区是 40，避免点在缝隙里没反应
+        FavHeart({
+          liked: this.liked,
+          iconSize: 20,
+          onToggle: () => { this.onToggleLike(); }
+        })
+        .margin({ left: 12 })
       }
     }
     .width('100%')
@@ -130,6 +270,8 @@ export struct SongRow {
     .backgroundColor(this.pressed
       ? (this.isDark ? '#14FFFFFF' : '#0D000000')
       : '#00000000')
+    // 2.6.35：按压时整行缩到 96.5%（缩放要挂在 animation 之前才会被它接管）
+    .scale({ x: this.pressed ? 0.965 : 1, y: this.pressed ? 0.965 : 1 })
     // 按下用 0 时长瞬时生效（要跟手指同步，慢了会觉得迟滞），
     // 松手用 spring 柔和退回，避免「啪」一下跳回去。
     .animation(this.pressed
@@ -157,6 +299,8 @@ export struct HomeSongRow {
   @Prop coverUrl: string;
   @Prop liked: boolean;
   onToggle: () => void = () => {};
+  /** 按下态：整格轻微缩放回弹（2.6.35） */
+  @State private pressed2: boolean = false;
 
   /** 音质行简写：FLAC · 02:49 */
   private qualityText(): string {
@@ -209,19 +353,29 @@ export struct HomeSongRow {
       .margin({ left: 10 })
       .alignItems(HorizontalAlign.Start)
 
-      Image(this.liked ?
-        (this.isDark ? $r('app.media.ic_heart_f') : $r('app.media.ic_heart_f_d')) :
-        (this.isDark ? $r('app.media.ic_heart') : $r('app.media.ic_heart_d')))
-        .width(16).height(16)
-        .margin({ left: 8 })
-        .padding(0)
-        // 图标只有 16，热区放大到 36 才好点
-        .responseRegion({ x: -10, y: -10, width: 36, height: 36 })
-        .onClick(() => { this.onToggle(); })
+      // 图标 16 + 组件命中区 32，够点了
+      FavHeart({
+        liked: this.liked,
+        iconSize: 16,
+        onToggle: () => { this.onToggle(); }
+      })
+      .margin({ left: 8 })
     }
     .width('100%')
     .height(58)
     .alignItems(VerticalAlign.Center)
+    // 2.6.35：首页网格格按下轻微缩放回弹
+    .scale({ x: this.pressed2 ? 0.96 : 1, y: this.pressed2 ? 0.96 : 1 })
+    .animation(this.pressed2
+      ? { duration: 0 }
+      : { curve: curves.springMotion(0.28, 0.9) })
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) {
+        this.pressed2 = true;
+      } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+        this.pressed2 = false;
+      }
+    })
   }
 }
 

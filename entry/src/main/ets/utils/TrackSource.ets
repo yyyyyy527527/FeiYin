@@ -71,6 +71,23 @@ export class TrackSource implements IDataSource {
     }
   }
 
+  /**
+   * 单项移动（队列拖拽排序）：只通知位置变化，不整表重建。
+   * onMove 的落位动画要求「数据仅顺序变化」，onDataReloaded 会把动画打断，
+   * 所以拖拽路径必须走 onDataMove。
+   */
+  moveItem(from: number, to: number): void {
+    if (from === to || from < 0 || to < 0 || from >= this.items.length || to >= this.items.length) {
+      return;
+    }
+    const t: Track = this.items[from];
+    this.items.splice(from, 1);
+    this.items.splice(to, 0, t);
+    for (const l of this.listeners) {
+      l.onDataMove(from, to);
+    }
+  }
+
   /** 已经加载的条数 */
   count(): number {
     return this.items.length;

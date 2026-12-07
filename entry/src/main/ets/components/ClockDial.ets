@@ -35,7 +35,29 @@ export struct ClockDial {
   /** 平滑后的进度：直接跟 @Prop 会在换句瞬间跳变，这里做每帧追 11 倍的缓动 */
   private smooth: number = 0;
 
+  // ---- 绘制缓存：这些量在一次绘制里被反复用到，且大多帧间不变 ----
+  /** 上次切词用的文本；文本没换就复用切词结果，省掉每帧逐字符扫描 */
+  private unitsText: string = '';
+  private unitsCache: string[] = [];
+  /** 上次派生颜色用的主色；accent 没换就复用，省掉每帧 hex→hsl→rgb 解析 */
+  private toneAccent: string = '';
+  private toneRing: string = '';
+  private toneRingHot: string = '';
+  private toneGlow: string = '';
+  private toneTick: string = '';
+  private toneTickLong: string = '';
+  private toneInner: string = '';
+  private toneWide: string = '';
+  private toneLit: string = '';
+  /** 歌词卡边框色（build 里用，随 progress 每 200ms build 一次，不能现算 tone） */
+  private toneFrame: string = '';
+  /** 上一帧画完后留下的画面签名；暂停静止时据此跳过重绘 */
+  private lastSig: string = '';
+
   aboutToAppear(): void {
+    // 首次 build 前算好派生色（含边框用的 toneFrame），避免首帧边框无色。
+    // 之后 draw() 里 accent 变化时会自动重算。
+    this.refreshTones();
     this.smooth = this.progress;
     this.lastMs = Date.now();
     this.timer = setInterval(() => {
@@ -131,25 +153,71 @@ export struct ClockDial {
     return w;
   }
 
+  /**
+   * 派生色只在 accent 变化时重算。之前每帧调用 9~10 次 tone()（每帧都要做
+   * hex→hsl→rgb→拼字符串），文字循环里每个词还再算一次；这些色在一首歌里
+   * 几乎不变，纯属重复计算。缓存后暂停静止帧连一次都不用算。
+   */
+  private refreshTones(): void {
+    if (this.toneAccent === this.accent) {
+      return;
+    }
+    const ac: string = this.accent;
+    this.toneAccent = ac;
+    this.toneRing = tone(ac, 0.64);
+    this.toneRingHot = tone(ac, 0.82);
+    this.toneGlow = tone(ac, 0.58, 0.92);
+    this.toneTick = tone(ac, 0.66, 0.26);
+    this.toneTickLong = tone(ac, 0.70, 0.38);
+    this.toneInner = tone(ac, 0.62, 0.20);
+    this.toneWide = tone(ac, 0.60, 0.085);
+    this.toneLit = tone(ac, 0.68, 0.90);
+    this.toneFrame = tone(ac, 0.62, 0.34);
+  }
+
+  /** 切词只在文本变化时重做（见 units() 的说明：按词块排，不是逐字） */
+  private unitsCached(): string[] {
+    if (this.unitsText !== this.text) {
+      this.unitsText = this.text;
+      this.unitsCache = this.units();
+    }
+    return this.unitsCache;
+  }
+
   private draw(): void {
     if (!this.ready) {
       return;
     }
+
+    // 暂停时：进度已收敛、相位不动、外部属性也没变 → 画面完全静止。
+    // 这时跳过整帧重绘（清屏 + 12 刻度 + 发光弧 + 文字阴影 + 拖尾），
+    // 之前暂停后仍以 25fps 全量重画一张静止的图，纯白烧 CPU 和电量。
+    // 签名里带上所有会影响画面的量，任何一个变化都会触发重绘。
+    const settled: boolean = Math.abs(this.smooth - this.progress) < 0.001;
+    const sig: string = this.playing ? '' : [
+      this.text, this.accent, this.dialSize, this.progress.toFixed(4),
+      this.smooth.toFixed(4), this.phase.toFixed(4), this.ready
+    ].join('|');
+    if (!this.playing && settled && sig === this.lastSig) {
+      return;
+    }
+    this.lastSig = sig;
+
+    this.refreshTones();
     const ctx: CanvasRenderingContext2D = this.ctx;
     const D: number = this.dialSize;
     const cx: number = D / 2;
     const cy: number = D / 2;
     const R: number = D / 2 - 6;
 
-    // 这一帧要用到的几档颜色，全部来自封面主色的色相
-    const ac: string = this.accent;
-    const ring: string = tone(ac, 0.64);
-    const ringHot: string = tone(ac, 0.82);
-    const glow: string = tone(ac, 0.58, 0.92);
+    // 派生色取自缓存；这两个常量色不随主色变化
+    const ring: string = this.toneRing;
+    const ringHot: string = this.toneRingHot;
+    const glow: string = this.toneGlow;
     const textOn: string = 'rgba(255,252,254,0.97)';
     const textOff: string = 'rgba(255,255,255,0.66)';
-    const tick: string = tone(ac, 0.66, 0.26);
-    const tickLong: string = tone(ac, 0.70, 0.38);
+    const tick: string = this.toneTick;
+    const tickLong: string = this.toneTickLong;
 
     ctx.clearRect(0, 0, D, D);
 
@@ -168,7 +236,7 @@ export struct ClockDial {
 
     // ---- 内环：一圈细线，把"封面区"和"歌词带"分开 ----
     // 半径压在封面边缘外一点点，作用是给封面一圈台阶，不是装饰
-    ctx.strokeStyle = tone(ac, 0.62, 0.20);
+    ctx.strokeStyle = this.toneInner;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(cx, cy, R * 0.72, 0, Math.PI * 2);
@@ -176,7 +244,7 @@ export struct ClockDial {
 
     // ---- 主环：三遍。宽晕 → 辉光 → 亮芯 ----
     const breath: number = 0.85 + Math.sin(this.phase) * 0.15;
-    ctx.strokeStyle = tone(ac, 0.60, 0.085);
+    ctx.strokeStyle = this.toneWide;
     ctx.lineWidth = 5;
     ctx.beginPath();
     ctx.arc(cx, cy, R, 0, Math.PI * 2);
@@ -199,12 +267,14 @@ export struct ClockDial {
     ctx.stroke();
 
     // ---- 字：按"词块"沿环排开，句首到句尾 ----
-    const us: string[] = this.units();
+    const us: string[] = this.unitsCached();
     const n: number = us.length;
     // 字带中心：夹在封面边缘（0.60 直径）与环内缘之间
     const textR: number = R * 0.882;
-    // 字号跟着环径走：大屏更大，小屏不至于把字甩出环外
-    const BASE_PX: number = Math.min(23.5, Math.max(17, D * 0.0685));
+    // 字号跟着环径走：大屏更大，小屏不至于把字甩出环外。
+    // 2.6.34 整体上调一档（23.5/17/0.0685 → 27/19/0.082）：
+    // 环心歌词是这块皮肤唯一的信息载体，之前偏秀气，长句会被自适应压得偏小
+    const BASE_PX: number = Math.min(27, Math.max(19, D * 0.082));
     // 180° 是上限：再往外绕，两端的字就要翻过去倒着看了
     const MAX_SPAN: number = 180;
     let fontPx: number = BASE_PX;
@@ -278,7 +348,7 @@ export struct ClockDial {
         ctx.translate(x, y);
         ctx.rotate(a + Math.PI / 2);
         if (on) {
-          ctx.shadowColor = tone(ac, 0.68, 0.90);
+          ctx.shadowColor = this.toneLit;
           ctx.shadowBlur = 12;
           ctx.fillStyle = textOn;
         } else {
@@ -334,7 +404,7 @@ export struct ClockDial {
           .objectFit(ImageFit.Cover)
           .saturate(1.04)
           .brightness(0.96)
-          .border({ width: 1, color: tone(this.accent, 0.62, 0.34) })
+          .border({ width: 1, color: this.toneFrame })
           .shadow({ radius: 22, color: 'rgba(0,0,0,0.55)', offsetX: 0, offsetY: 6 })
       }
       Canvas(this.ctx)

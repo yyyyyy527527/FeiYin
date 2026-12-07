@@ -164,18 +164,30 @@ export async function pickCoverTone(url: string): Promise<CoverTone> {
       desiredSize: { width: 20, height: 20 },
       desiredPixelFormat: image.PixelMapFormat.RGBA_8888
     };
-    const pm: image.PixelMap = await src.createPixelMap(opts);
-    // 解码完立刻放掉 ImageSource：它内部还攥着刚下载的原始封面缓冲
-    src.release();
-    const info: image.ImageInfo = await pm.getImageInfo();
-    const w: number = info.size.width;
-    const h: number = info.size.height;
-    const buf: ArrayBuffer = new ArrayBuffer(w * h * 4);
-    await pm.readPixelsToBuffer(buf);
-    // 读出像素就放掉 PixelMap，别等 GC
-    pm.release();
+    // 解码完立刻放掉 ImageSource：它内部还攥着刚下载的原始封面缓冲。
+    // 无论后续 createPixelMap/getImageInfo/readPixels 哪一步抛错，都要放掉
+    // 已经创建的 native 对象（封面损坏时这些调用会抛，之前只在正常路径 release，
+    // 切歌反复触发会让 PixelMap 泄漏累积）。
+    let pm: image.PixelMap | undefined = undefined;
+    let buf: ArrayBuffer = new ArrayBuffer(0);
+    let info: image.ImageInfo | undefined = undefined;
+    try {
+      pm = await src.createPixelMap(opts);
+      info = await pm.getImageInfo();
+      const w: number = info.size.width;
+      const h: number = info.size.height;
+      buf = new ArrayBuffer(w * h * 4);
+      await pm.readPixelsToBuffer(buf);
+    } finally {
+      if (pm !== undefined) {
+        pm.release();
+      }
+      src.release();
+    }
     const px: Uint8Array = new Uint8Array(buf);
-    const bgra: boolean = info.pixelFormat === image.PixelMapFormat.BGRA_8888;
+    const w: number = info === undefined ? 0 : info.size.width;
+    const h: number = info === undefined ? 0 : info.size.height;
+    const bgra: boolean = info !== undefined && info.pixelFormat === image.PixelMapFormat.BGRA_8888;
 
     // 12 个色相桶：权重 = 饱和度 × 中间亮度加成。黑白灰的 s 接近 0，自然被压掉
     let ar: number = 0;

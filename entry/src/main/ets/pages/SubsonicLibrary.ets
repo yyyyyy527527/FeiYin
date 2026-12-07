@@ -10,6 +10,7 @@ import { SettingsPanel } from '../components/SettingsPanel';
 import { PlaylistCover, PlaylistRow, SheetScrim, PlaylistNameSheet, CheckRow } from '../components/PlaylistParts';
 import { TrackSource } from '../utils/TrackSource';
 import { qualityText, pairTracks, pairKey, errText, primaryArtist } from '../utils/TrackUtils';
+import { tone } from '../utils/CoverColor';
 import { AlbumCell, SongRow, HomeSongRow } from '../components/TrackRows';
 import { SearchPage } from '../components/SearchPage';
 import { PlayerCore } from '../player/PlayerCore';
@@ -41,6 +42,8 @@ const EDGE_BACK_W: number = 32;
 @Component
 struct SubsonicLibrary {
   @StorageProp('isDark') private isDark: boolean = true;
+  /** 封面主色：氛围光跟着当前歌走，取不到时回落品牌红（2.6.35） */
+  @StorageProp('coverAccent') private coverAccent: string = '#FF6470';
   @State private navTab: string = 'home';
   @State private view: SubView = 'main';
   /**
@@ -55,10 +58,25 @@ struct SubsonicLibrary {
    * 层级关系用水平方向表达，比单纯淡入淡出更容易看懂「进了一层 / 退了一层」。
    */
   @State private contentSlide: number = 0;
-  /** 内容层缩放：换层时轻微后退，给「进了一层」一点纵深 */
-  @State private contentScale: number = 1;
-  /** 过渡淡出阶段的定时器句柄（-1 表示没有在跑） */
-  private transitionTimer: number = -1;
+  /**
+   * 跟手翻页：横滑时当前屏与相邻屏一起跟着手指平移，松手吸附到下一屏或弹回。
+   * swipeX 是手指实时位移（vp），swiping 表示正处于跟手/吸附过程。
+   * 两屏都是常驻 tab，只改可见性与 translate，不重建列表树。
+   */
+  @State private swipeX: number = 0;
+  @State private swiping: boolean = false;
+  private swipeFrom: string = '';
+  private swipeTo: string = '';
+  private swipeDir: number = 0;
+  private swipeSeq: number = 0;
+  /** page=主界面跟手翻页；back=详情/搜索/弹层场景，沿用原来的松手判定 */
+  private swipeMode: 'page' | 'back' | 'none' = 'none';
+  /**
+   * 过渡代次号：每次 crossfade 自增。退场动画的 onFinish 里比对，
+   * 只有最新一次才允许换内容——用它取代原来的 setTimeout + clearTimeout，
+   * 根治快切 tab 时旧动画回调补一次入场导致的「闪一下」。
+   */
+  private transitionSeq: number = 0;
   @State private albums: Album[] = [];
   /** 首页「全部专辑」板块预览：只放前 6 张（3 列 × 2 行） */
   @State private homeAlbums: Album[] = [];
@@ -255,11 +273,8 @@ struct SubsonicLibrary {
       ctx.eventHub.off('shortcut_action', this.shortcutHandler);
       this.shortcutSubscribed = false;
     }
-    // 过渡定时器不清会一直持有本组件实例，退出页面后回调里还在改已销毁的状态
-    if (this.transitionTimer !== -1) {
-      clearTimeout(this.transitionTimer);
-      this.transitionTimer = -1;
-    }
+    // 过渡改由动画 onFinish 驱动（无定时器可清）；alive 已置 false，
+    // 迟到的 onFinish 回调会在入口处被守卫丢弃，不会改已销毁的状态。
   }
 
   private cover(coverArt: string, size: number): string {
@@ -391,6 +406,8 @@ struct SubsonicLibrary {
     this.starredLoaded = true;
     if (this.starredSongs.length === 0) {
       this.error = '还没有收藏的歌曲';
+      // 取消到一首不剩：同步清掉离线缓存，避免冷启动又看到旧收藏
+      Store.get().clearStarredCache();
     }
     // 正在播放的就是这首时，播放页红心与锁屏/控制中心的状态一起跟着变
     Store.get().player().syncFavoriteFromExternal(t.id, false);
@@ -588,13 +605,15 @@ struct SubsonicLibrary {
           this.applySort();
         }
       } else {
-        this.songs.append(page);
         for (const t of page) {
           this.songsRaw.push(t);
         }
-        // 非默认排序时把新页并入排序（random 不逐页洗，避免后台每页都重洗）
+        // 非默认排序时把新页归并进已排序列表（O(n+m)，只重建一次）；
+        // 默认顺序直接追加；random 不逐页洗，等读完统一洗牌。
         if (this.songsSort !== 'default' && this.songsSort !== 'random') {
-          this.applySort();
+          this.mergeSortedPage(page);
+        } else {
+          this.songs.append(page);
         }
       }
       this.songsCount = this.songs.count();
@@ -753,6 +772,50 @@ struct SubsonicLibrary {
     return 0;
   }
 
+  /**
+   * 分页追加时把新页归并进「已排好序」的主列表，避免每页都全量重排。
+   *
+   * 原做法：append(page) 触发一次整表重建 → applySort() 里 setAll 又触发一次，
+   * 且 list.sort 是 O(n log n)。3000 首歌 30 页要全量排 30 次 + 重建 60 次，
+   * 边滚边加载时就会卡顿。
+   *
+   * 新做法：主列表始终有序；新页单独 sort（只有一页，几十条，很快），
+   * 再和主列表做一次线性归并 O(n+m)，最后 setAll 一次（只重建一次）。
+   * 排序结果与原 Array.sort 完全一致（比较用的是同一个 sortCompare）。
+   * random 排序不走这里（要等全量读完统一洗牌，保证滚动位置稳定）。
+   */
+  private mergeSortedPage(page: Track[]): void {
+    const base: Track[] = this.songs.all();
+    if (page.length === 0) {
+      return;
+    }
+    if (base.length === 0) {
+      this.songs.setAll(page);
+      return;
+    }
+    // 新页就地排序（只有一页，O(m log m)，m 很小）
+    page.sort((a: Track, b: Track) => this.sortCompare(a, b));
+    const merged: Track[] = new Array<Track>(base.length + page.length);
+    let i: number = 0;
+    let j: number = 0;
+    let k: number = 0;
+    while (i < base.length && j < page.length) {
+      // <= 保证稳定：相等时保留先加载的顺序，与 Array.sort 稳定性一致
+      if (this.sortCompare(base[i], page[j]) <= 0) {
+        merged[k++] = base[i++];
+      } else {
+        merged[k++] = page[j++];
+      }
+    }
+    while (i < base.length) {
+      merged[k++] = base[i++];
+    }
+    while (j < page.length) {
+      merged[k++] = page[j++];
+    }
+    this.songs.setAll(merged);
+  }
+
   /** 对已加载的列表就地重排并通知列表刷新 */
   private applySort(): void {
     const list: Track[] = this.songs.all();
@@ -818,6 +881,10 @@ struct SubsonicLibrary {
       this.starredLoaded = true;
       if (r.songs.length > 0) {
         Store.get().saveStarredCache(r.songs);
+      } else {
+        // 服务端确认一首收藏都没有：必须清掉落盘缓存，
+        // 否则离线冷启动进喜爱页会看到早已取消的歌。
+        Store.get().clearStarredCache();
       }
       // 消费掉播放页收藏操作留下的刷新标记
       AppStorage.setOrCreate('starredDirty', false);
@@ -1167,6 +1234,48 @@ struct SubsonicLibrary {
     this.queueEmptyHint = '队列已清空';
     this.sheet = 'none';
     toast('已清空播放队列');
+  }
+
+  /**
+   * 队列行的复用 key。
+   * 不能带行号：拖拽重排后行号变了，带行号的 key 会让整屏行全部重建，
+   * onMove 的落位动画直接失效。改成「id + 同 id 出现序号」——
+   * 同一首歌进两次队列也能区分，且移动时 key 不变。
+   * 仍拼上 queueCur：切换播放曲目时要靠 key 变化刷新「播放中」高亮。
+   */
+  private queueKey(t: Track, i: number): string {
+    let occ: number = 0;
+    for (let k = 0; k < i && k < this.queueSongs.length; k++) {
+      if (this.queueSongs[k].id === t.id) {
+        occ++;
+      }
+    }
+    return t.id + '#' + occ.toString() + '_' + this.queueCur.toString();
+  }
+
+  /**
+   * 拖拽落位（onMove 回调，离手触发一次）。
+   * 三步必须同步做：播放器队列搬移（含随机表与当前下标映射）、
+   * 数据源 onDataMove（触发落位动画）、@State 快照回填（行内高亮）。
+   * 中间任何一步用 setAll 全量刷都会打断动画或让随机模式指错歌。
+   */
+  private moveQueueItem(from: number, to: number): void {
+    if (from === to || from < 0 || to < 0
+      || from >= this.queueSongs.length || to >= this.queueSongs.length) {
+      return;
+    }
+    const p: PlayerCore = Store.get().player();
+    p.moveInQueue(from, to);
+    this.queueSrc.moveItem(from, to);
+    const moved: Track = this.queueSongs[from];
+    const list: Track[] = [];
+    for (let k = 0; k < this.queueSongs.length; k++) {
+      list.push(this.queueSongs[k]);
+    }
+    list.splice(from, 1);
+    list.splice(to, 0, moved);
+    this.queueSongs = list;
+    this.queueCur = p.currentIndex;
   }
 
   /** 「下一首播放」的目标是当前曲目之后的那首，显示出来避免用户猜 */
@@ -1727,7 +1836,10 @@ struct SubsonicLibrary {
   }
 
   private playSongList(songs: Track[], idx: number): void {
-    if (songs.length === 0) {
+    // idx 来自异步列表，点击时列表可能已收缩（搜索结果刷新、歌单删歌、排序重排）。
+    // playQueue 内部虽会把起点夹到范围内，但下面的 songs[idx].title 用的是原始 idx，
+    // 越界会直接抛 TypeError。与同文件其它播放入口保持一致，先夹住 idx。
+    if (songs.length === 0 || idx < 0 || idx >= songs.length) {
       return;
     }
     Store.get().player().playQueue(songs, idx);
@@ -1788,46 +1900,64 @@ struct SubsonicLibrary {
     const ctx = this.getUIContext();
     const dir: number = slideFrom === 0 ? 0 : (slideFrom > 0 ? 1 : -1);
 
-    // 上一次还在跑：先掐掉它的定时器。
-    // 不掐的话，旧定时器会在新内容已经出来之后再补一次淡入，表现为闪一下。
-    if (this.transitionTimer !== -1) {
-      clearTimeout(this.transitionTimer);
-      this.transitionTimer = -1;
+    // 领一个代次号。退场动画的 onFinish 里比对它：只有与当前代次一致的那次
+    // 才被允许交接；被后来者取代的旧动画即使回调，也会在入口处被丢弃。
+    // 这是取代 setTimeout + clearTimeout 的关键——定时器清不掉已经启动的动画，
+    // 而代次号能让所有「旧动画的迟到回调」统一失效。
+    const seq: number = ++this.transitionSeq;
+
+    // 同层 tab 切换（dir=0）：瞬时完成，绝不给内容层挂淡入动画。
+    // 原因：contentOpacity / contentSlide / contentShift 是 @State，挂在包含五个
+    // 常驻 tab 的内容层上。animateTo 每帧改它们 → 每帧触发整页 build() 重组，
+    // 五个 tab 的 ForEach、quadRows()/pairTracks() 数组切分全部重跑。
+    // 这才是「点导航栏切换慢」的真正瓶颈——与动画时长无关（450ms→220ms 也没用，
+    // 因为每帧都很重）。五个 tab 常驻、只切 Visibility，本身就是原子的，
+    // 瞬时换完没有中间帧；选中态观感由 BottomNav 圆点自己的 spring 动画负责。
+    // 顺带把可能残留的换层动画状态复位，避免快速点 tab 打断换层后停在半透明。
+    if (dir === 0) {
+      this.contentOpacity = 1;
+      this.contentSlide = 0;
+      this.contentShift = 0;
+      mutate();
+      return;
     }
 
-    // 第一段：旧内容退场。刻意不退到全透明——
+    // 换层（进/出详情页）：旧内容退场。刻意不退到全透明——
     // 留 0.22 托住交接帧，容器底色不会在中间"漏"出来。
-    ctx.animateTo(Motion.exit(Motion.CONTENT_OUT), () => {
-      this.contentOpacity = 0.22;
-      this.contentSlide = -dir * Motion.PUSH_BACK;
-      this.contentShift = -6;
-      this.contentScale = Motion.PUSH_SCALE + (1 - Motion.PUSH_SCALE) * 0.6;
-    });
-
-    this.transitionTimer = setTimeout(() => {
-      this.transitionTimer = -1;
+    //
+    // 交接动作放进退场动画自己的 onFinish（与帧同步、动画真正结束才触发），
+    // 而不是墙钟 setTimeout(CONTENT_OUT)：后者跑在 JS 事件循环上，与动画不在
+    // 同一时间轴，事件循环一拥塞，换内容就会晚于退场、中间露出空帧，或早于退场
+    // 而闪一下——这正是快切竞态的根因。
+    const exitParam: AnimateParam = Motion.exit(Motion.CONTENT_OUT);
+    exitParam.onFinish = () => {
+      // 动画被系统提前结束（如关动画、切后台）或页面已销毁时，onFinish 也可能
+      // 触发；这里只认「仍是当前代次 + 组件还活着」的回调。
+      if (seq !== this.transitionSeq || !this.alive) {
+        return;
+      }
       // 换内容那一帧：新内容先摆到进场位，第一次绘制就已经"偏位 + 半透"，
-      // 不会出现硬切帧。
+      // 不会出现硬切帧。属性先就地设好（不进 animateTo），作为入场动画的起点。
       this.contentOpacity = 0.22;
       this.contentSlide = dir * Motion.PUSH_IN;
       this.contentShift = dir === 0 ? Motion.TAB_RISE : 0;
-      this.contentScale = Motion.PUSH_SCALE;
-      ctx.animateTo({ duration: 0 }, () => {
-        mutate();
+      mutate();
+      // 入场：位移、透明度共用一个弹簧，节奏一致。
+      // damping 0.92 几乎不过冲——整页内容的过冲会让人晕。
+      // 不再隔 setTimeout(16)：onFinish 本身已是交接后的新一帧，
+      // animateTo 的事件在下一次渲染才应用，起点就是刚摆好的进场位，
+      // 既不会把「换内容 + 起动画」挤在同一帧掉帧，也不会多出一个空帧。
+      ctx.animateTo(Motion.enter(0.26, 0.92), () => {
+        this.contentOpacity = 1;
+        this.contentSlide = 0;
+        this.contentShift = 0;
       });
-      // 隔一帧再起动画：换内容和起动画挤在同一帧，列表这种重内容会掉帧。
-      this.transitionTimer = setTimeout(() => {
-        this.transitionTimer = -1;
-        // 入场：位移、透明度、缩放共用一个弹簧，节奏一致。
-        // damping 0.92 几乎不过冲——整页内容的过冲会让人晕。
-        ctx.animateTo(Motion.enter(0.26, 0.92), () => {
-          this.contentOpacity = 1;
-          this.contentSlide = 0;
-          this.contentShift = 0;
-          this.contentScale = 1;
-        });
-      }, 16);
-    }, Motion.CONTENT_OUT);
+    };
+    ctx.animateTo(exitParam, () => {
+      this.contentOpacity = 0.22;
+      this.contentSlide = -dir * Motion.PUSH_BACK;
+      this.contentShift = -6;
+    });
   }
 
   private selectTab(t: string): void {
@@ -1843,14 +1973,13 @@ struct SubsonicLibrary {
       }
       return;
     }
-    // 换内容包在过渡里：先淡出，再切 tab 并淡入
-    this.crossfade(() => {
-      this.navTab = t;
-      this.view = 'main';
-      this.error = '';
-      // 播放页下拉时要垫一层"下面的页面底色"，它得知道当前停在哪一页
-      AppStorage.setOrCreate('navTab', t);
-    });
+    // 同层 tab 瞬时切换：内容五个 tab 常驻，只切 Visibility，本身是原子的。
+    // 不再挂淡入动画——@State 每帧驱动整树重组是掉帧来源；选中态观感交给
+    // BottomNav 圆点自己的短动画（70ms）负责，与内容几乎同时落定。
+    this.navTab = t;
+    this.view = 'main';
+    this.error = '';
+    AppStorage.setOrCreate('navTab', t);
     if (t === 'home' && this.homeAlbums.length === 0) {
       this.loadHome();
     } else if (t === 'home') {
@@ -1869,24 +1998,35 @@ struct SubsonicLibrary {
 
   // ============ 组件 ============
 
-  /**
-   * 页面转场（本页作为"下层"时）。
-   *
-   * 只做压暗，不做位移。上层页面有两种进入方向：播放页是整屏从底部推上来，
-   * 设置页是横向推入；下层若也跟着左移，播放页纵向推入时就会横着错位。
-   * 变暗没有方向，两种都成立，而且"上面推、下面沉"本身就给出了纵深。
-   */
-  pageTransition() {
-    // 恢复（上层页面退出、本页回来）比压暗快：返回时用户已经等过一次转场，
-    // 背景再花 340ms 慢慢亮起来会显得拖；压暗可以慢，恢复必须短。
-    PageTransitionEnter({ duration: 240, curve: Curve.FastOutSlowIn })
-      .opacity(Motion.DIM)
-    PageTransitionExit({ duration: Motion.PAGE_IN, curve: Curve.FastOutSlowIn })
-      .opacity(Motion.DIM)
+  // 不再自定义 pageTransition：本页五个主 tab 常驻，是一棵重树。
+  // 进/出子页面时逐帧对这棵重树做 opacity 合成，是页面切换掉帧的直接来源
+  //（与统计页/设置页此前移除自定义转场同一原因）。交系统默认转场走快照优化，
+  // 对重页面稳定得多；且播放页是全屏不透明覆盖，下层压暗本来就几乎看不见。
+
+  /** 氛围光颜色：主色提亮到「发光体」区间、透明度压到只做氛围，不干扰文字对比度 */
+  private glowColor(): string {
+    const a: string = this.coverAccent;
+    if (a.length < 7 || a.charAt(0) !== '#') {
+      return 'rgba(0,0,0,0)';
+    }
+    return tone(a, 0.62, 0.18);
   }
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
+      // 氛围光（2.6.35）：当前歌曲封面主色从页面顶部渗入，只占上方约 1/3、
+      // 底部自然消散；不参与命中。切歌跟随 coverAccent 变化。
+      Column()
+        .width('150%')
+        .height(280)
+        .radialGradient({
+          center: ['50%', '0%'],
+          radius: 260,
+          colors: [[this.glowColor(), 0], ['rgba(0,0,0,0)', 1]]
+        })
+        .position({ x: '-25%', y: -50 })
+        .hitTestBehavior(HitTestMode.None)
+
       // 内容层：铺满整屏，从顶部标题条和底部导航条下面穿过
       Column() {
         if (this.view === 'playlist') {
@@ -1909,29 +2049,50 @@ struct SubsonicLibrary {
           })
         } else if (this.view === 'albums') {
           this.albumsBody()
-        } else if (this.navTab === 'home') {
-          this.homeBody()
-        } else if (this.navTab === 'songs') {
-          this.songsBody()
-        } else if (this.navTab === 'playlists') {
-          this.playlistsBody()
-        } else if (this.navTab === 'starred') {
-          this.starredBody()
         } else {
-          // 设置页：标题交给面板内部，作为滚动首项，跟内容一起滚走
-          Column() {
-            SettingsPanel({ bottomPad: BOTTOM_PAD }) {
-              this.pageHeader()
+          // 五个主 tab 常驻，只切 Visibility：切 tab 时不再卸载整棵旧列表树、挂载新树
+          // （这是切换掉帧的主因），改为只改一个可见性属性，节点全程复用。
+          // 非当前 tab 用 Visibility.None，不参与布局也不绘制，仅保留组件实例。
+          Stack() {
+            Column() { this.homeBody() }
+              .width('100%').height('100%')
+              .translate({ x: this.tabSwipeX('home') })
+              .visibility(this.tabVisible('home'))
+            Column() { this.songsBody() }
+              .width('100%').height('100%')
+              .translate({ x: this.tabSwipeX('songs') })
+              .visibility(this.tabVisible('songs'))
+            Column() { this.playlistsBody() }
+              .width('100%').height('100%')
+              .translate({ x: this.tabSwipeX('playlists') })
+              .visibility(this.tabVisible('playlists'))
+            Column() { this.starredBody() }
+              .width('100%').height('100%')
+              .translate({ x: this.tabSwipeX('starred') })
+              .visibility(this.tabVisible('starred'))
+            // 设置页：标题交给面板内部，作为滚动首项，跟内容一起滚走
+            Column() {
+              SettingsPanel({ bottomPad: BOTTOM_PAD }) {
+                this.pageHeader()
+              }
             }
+            .width('100%').height('100%')
+            .translate({ x: this.tabSwipeX('settings') })
+            .visibility(this.tabVisible('settings'))
           }
           .width('100%').height('100%')
+          .clip(true)
         }
       }
       .width('100%').height('100%')
-      // 淡入淡出 + 轻微纵向位移，由 crossfade 驱动（见下方方法）
+      // 淡入淡出 + 轻微纵向位移，由 crossfade 驱动（见下方方法）。
+      // 不再挂 scale：整棵列表树按缩放比例逐帧重新栅格化是掉帧主因，
+      // 而 0.985→1 这点缩放肉眼几乎看不出，性价比极低。
       .opacity(this.contentOpacity)
       .translate({ x: this.contentSlide, y: this.contentShift })
-      .scale({ x: this.contentScale, y: this.contentScale })
+      // 不用 renderGroup：五个主 tab 已改为常驻 + Visibility 切换，内容节点全程复用，
+      // 切换不再逐帧重绘整棵树。若这里再做合成分组，反而会在动画每帧把整棵内容树
+      // （含隐藏 tab 的列表）重新合成一张纹理，越合越卡。
       // 左右滑动：五个主界面之间切换；子页面右滑退回上一层。
       //
       // 手势必须挂在「内容层」而不是页面根节点上。挂根节点时它是弹层的祖先，
@@ -1939,9 +2100,39 @@ struct SubsonicLibrary {
       // 会把系统的侧滑返回手势挤掉——这就是「弹窗出来了，手势返回不了」。
       // 挂内容层后，弹层（兄弟节点）盖在上面时命中不到这里，手势自然不参与。
       .gesture(
-        PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 20 })
+        // distance 官方默认 5，文档明确说「tab 滑动场景设成 1 让手势更易识别、
+        // 避免响应慢」。这里设 2：既让起手几乎立即跟手，又不至于把纵向列表滚动
+        // 误判成横滑（direction 已限定 Horizontal，纵向滚动不受影响）。
+        PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 2 })
+          .onActionStart((event: GestureEvent) => {
+            // 起手即带初始位移锁定方向，省掉等 onActionUpdate 第一帧的延迟
+            this.beginSwipe();
+            this.updateSwipe(Number(event.offsetX));
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            this.updateSwipe(Number(event.offsetX));
+          })
           .onActionEnd((event: GestureEvent) => {
-            this.handleSwipe(event.offsetX, event.offsetY);
+            this.endSwipe(Number(event.offsetX), Number(event.offsetY), Number(event.velocityX));
+          })
+          .onActionCancel(() => {
+            // 手势被打断（如系统返回介入）：用弹簧弹回归位，避免瞬间跳变闪一下
+            this.swipeMode = 'none';
+            if (this.swiping) {
+              const seq: number = ++this.swipeSeq;
+              // 打断弹回不继承手速，给一个小的反向初速让它温和归位即可
+              const p: AnimateParam = Motion.modalSpring(0);
+              p.onFinish = () => {
+                if (seq !== this.swipeSeq || !this.alive) {
+                  return;
+                }
+                this.swiping = false;
+                this.swipeX = 0;
+              };
+              this.getUIContext().animateTo(p, () => {
+                this.swipeX = 0;
+              });
+            }
           })
       )
       // 屏幕左右边缘留给系统全面屏返回手势：从边缘起手时不接管，
@@ -2065,6 +2256,168 @@ struct SubsonicLibrary {
    * 搜索页只接管「右滑返回」（搜索页左上角不再放返回钮）；
    * 左滑不处理，留给专辑卡片横向滚动。
    */
+  private static readonly TABS: string[] = ['home', 'songs', 'playlists', 'starred', 'settings'];
+
+  /** 跟手时某屏相对手指的横向位移：相邻屏预停在屏幕外，随手指一起推进来 */
+  private tabSwipeX(t: string): number {
+    if (!this.swiping) {
+      return 0;
+    }
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 0);
+    if (t === this.swipeFrom) {
+      return this.swipeX;
+    }
+    if (t === this.swipeTo) {
+      // swipeDir=1 下一屏在右侧(+w)，=-1 上一屏在左侧(-w)
+      return this.swipeDir * w + this.swipeX;
+    }
+    return 0;
+  }
+
+  /** 跟手时只有当前屏与相邻屏可见；其余仍隐藏，避免同时绘制五棵列表树 */
+  private tabVisible(t: string): Visibility {
+    if (this.swiping) {
+      return (t === this.swipeFrom || t === this.swipeTo) ? Visibility.Visible : Visibility.None;
+    }
+    return t === this.navTab ? Visibility.Visible : Visibility.None;
+  }
+
+  /** 横滑起手：主界面进入跟手翻页模式，其余场景（详情/搜索/弹层）走原来的松手判定 */
+  private beginSwipe(): void {
+    this.swipeSeq += 1;
+    if (this.view === 'main' && this.sheet === 'none') {
+      this.swipeMode = 'page';
+      this.swipeX = 0;
+      this.swiping = false;
+    } else {
+      this.swipeMode = 'back';
+    }
+  }
+
+  /** 跟手更新：手指横向位移直接喂给两屏，方向确定后锁定相邻屏 */
+  private updateSwipe(dx: number): void {
+    if (this.swipeMode !== 'page') {
+      return;
+    }
+    // 阈值略低于 PanGesture.distance(2)：起手那一帧（offsetX≈2）就能锁定方向，
+    // 不再多卡 8vp；横纵方向已由 PanDirection.Horizontal 在系统层过滤。
+    if (!this.swiping && Math.abs(dx) > 1) {
+      const i: number = SubsonicLibrary.TABS.indexOf(this.navTab);
+      if (i < 0) {
+        return;
+      }
+      const next: number = dx < 0 ? i + 1 : i - 1;
+      if (next < 0 || next >= SubsonicLibrary.TABS.length) {
+        return;
+      }
+      this.swipeDir = dx < 0 ? 1 : -1;
+      this.swipeFrom = this.navTab;
+      this.swipeTo = SubsonicLibrary.TABS[next];
+      this.swiping = true;
+    }
+    if (this.swiping) {
+      this.swipeX = dx;
+    }
+  }
+
+  /** 松手：过半屏则吸附切屏，否则弹回；两种都用带初速的弹簧，继承手指速度 */
+  private endSwipe(dx: number, dy: number, vx: number): void {
+    if (this.swipeMode !== 'page') {
+      // 详情/搜索/弹层场景：沿用原来的松手阈值判定
+      this.handleSwipe(dx, dy);
+      this.swipeMode = 'none';
+      return;
+    }
+    this.swipeMode = 'none';
+    if (!this.swiping) {
+      return;
+    }
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 0);
+    const far: boolean = Math.abs(this.swipeX) > w * 0.42;
+    const fast: boolean = Math.abs(vx) > 800 && Math.abs(this.swipeX) > w * 0.12;
+    const seq: number = this.swipeSeq;
+    const ctx = this.getUIContext();
+    const to: string = this.swipeTo;
+    const dir: number = this.swipeDir;
+    const fromX: number = this.swipeX;
+    if (far || fast) {
+      // 【核心修复】松手判定通过的这一刻就切 navTab——不再等弹簧 onFinish。
+      // interpolatingSpring 在过冲/被打断时 onFinish 经常不触发，之前把切 tab 押在
+      // 它上面，就会「看着滑过去了、实际没切」，下次起手又弹回旧 tab（切不过去）。
+      // 底部导航圆点靠 navTab 驱动，提前切也让选中态立刻跟手，不再拖尾巴。
+      // 此时 swiping 仍为 true，两屏照旧随 swipeX 平移，画面无缝衔接、不跳变。
+      this.navTab = to;
+      AppStorage.setOrCreate('navTab', to);
+      this.afterTabSwitched(to);
+      // 吸附到下一屏。tabSwipeX 里相邻屏位置 = dir*w + swipeX，
+      // 要让它落到中央 0、当前屏沿手指方向移出，swipeX 终点必须是 -dir*w。
+      // （写成 +dir*w 会让两屏朝反方向飞出 = 翻页异常）
+      const target: number = -dir * w;
+      const span: number = target - fromX;
+      const vNorm: number = Math.abs(span) > 1 ? vx / span : 0;
+      const p: AnimateParam = Motion.modalSpring(vNorm);
+      p.onFinish = () => {
+        if (seq !== this.swipeSeq || !this.alive) {
+          return;
+        }
+        // tab 已在上面切好，这里只收尾
+        this.swiping = false;
+        this.swipeX = 0;
+      };
+      ctx.animateTo(p, () => {
+        this.swipeX = target;
+      });
+      // 兜底：弹簧 onFinish 万一不触发，也要强制撤掉跟手态，避免两屏一直挂着
+      setTimeout(() => {
+        if (seq !== this.swipeSeq || !this.alive || !this.swiping) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+      }, 500);
+    } else {
+      // 弹回当前屏：swipeX 目标 0，属性改变量 = -fromX，
+      // 归一化初速按「目标 - 当前」算，方向与手速一致（否则会先往反方向抖一下）。
+      const vNorm: number = Math.abs(fromX) > 1 ? vx / (0 - fromX) : 0;
+      const p: AnimateParam = Motion.modalSpring(vNorm);
+      p.onFinish = () => {
+        if (seq !== this.swipeSeq || !this.alive) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+      };
+      ctx.animateTo(p, () => {
+        this.swipeX = 0;
+      });
+      setTimeout(() => {
+        if (seq !== this.swipeSeq || !this.alive || !this.swiping) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+      }, 500);
+    }
+  }
+
+  /** 滑到新 tab 后按需加载数据（与点按 tab 的判断保持一致） */
+  private afterTabSwitched(t: string): void {
+    if (t === 'home' && this.homeAlbums.length === 0) {
+      this.loadHome();
+    } else if (t === 'home') {
+      this.refreshDailyIfDirty();
+    } else if (t === 'songs' && this.songs.count() === 0) {
+      this.loadSongs(true);
+    } else if (t === 'playlists' && !this.playlistsLoaded) {
+      this.loadPlaylists();
+    } else if (t === 'starred') {
+      const dirty: boolean = AppStorage.get<boolean>('starredDirty') ?? false;
+      if (!this.starredLoaded || dirty) {
+        this.loadStarred();
+      }
+    }
+  }
+
   private handleSwipe(dx: number, dy: number): void {
     // 弹层打开时一律不翻页/不切 tab：这一刻的横滑只可能是想关弹层。
     // 手势已经挂到内容层、正常命中不到，这里是兜底——万一遮罩做成穿透，
@@ -2216,7 +2569,7 @@ struct SubsonicLibrary {
       }
     }
     .width('100%')
-    .padding({ left: 20, right: 20, top: this.topPad(), bottom: 14 })
+    .padding({ left: 20, right: 20, top: this.topPad(), bottom: 12 })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -2444,6 +2797,8 @@ struct SubsonicLibrary {
               }
             }
             .width(92).height(92)
+            .shadow(Theme.cardShadow(this.isDark))
+            .border({ width: 0.6, color: this.isDark ? '#1AFFFFFF' : '#12000000' })
 
             Text(e.track.title)
               .width('100%')
@@ -3408,7 +3763,7 @@ struct SubsonicLibrary {
     if (this.queueSongs.length === 0) {
       return this.queueEmptyHint;
     }
-    const base: string = this.queueSongs.length.toString() + ' 首';
+    const base: string = this.queueSongs.length.toString() + ' 首 · 长按拖动排序';
     const on: boolean = Store.get().settings.radio !== false && Store.get().isSubsonic;
     return on ? base + ' · 电台续播中' : base;
   }
@@ -3477,7 +3832,10 @@ struct SubsonicLibrary {
             ListItem() {
               this.queueRow(t, i)
             }
-          }, (t: Track, i: number) => t.id + '_' + i.toString() + '_' + this.queueCur.toString())
+          }, (t: Track, i: number) => this.queueKey(t, i))
+            .onMove((from: number, to: number) => {
+              this.moveQueueItem(from, to);
+            })
         }
         .width('100%')
         .height(sheetListMax(0.62))

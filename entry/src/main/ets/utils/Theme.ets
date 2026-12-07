@@ -17,105 +17,133 @@ function dark(): boolean {
 export class Theme {
   // ---------------- 背景层次 ----------------
   /**
-   * 页面底色：浅色模式用偏暖的米白（纸感），不用冷灰，
-   * 和白色卡片之间留出一点点层次，观感更朴素。
+   * 页面底色。深色统一为中性深灰（#0E0F12），不再用纯黑——
+   * 纯黑和卡片之间断层太硬；深灰让整机观感更从容、接近高端播放器的质感。
    */
   static bg(dark: boolean): string {
-    return dark ? '#0D0D0F' : '#F0EADC';  }
+    return dark ? '#0E0F12' : '#F4F3F0';
+  }
 
   /**
-   * 五个主界面各自的底色（底部导航的 home / songs / playlists / starred / settings）。
+   * 五个主界面底色。
    *
-   * 两套都往浅里挪了一档：深色不再是近黑 #0D0D0F，浅色也比原来的米黄更亮。
-   * 五个值之间只差色温、不差明度——差太多会变成五张不同 App 的截图，
-   * 而不是同一个 App 的五个角落。色相偏移都控制在 ±10 以内，一眼扫过去
-   * 是「这几个页面不太一样」，而不是「怎么花里胡哨的」。
+   * 旧版给每个页签配了不同色温（冷蓝/紫/青绿/玫/暖棕），一眼扫过去像五个 App，
+   * 这正是「花」的来源。新版统一成一组中性深灰阶：
+   * 所有页签都在同一个色相区间（近中性，略偏冷），只靠极轻微明度差区分，
+   * 既保持「各页略有不同」的细腻感，又不会跳色。浅色同理，统一冷白灰。
    *
-   * 注意：深色下背景整体提亮后，卡片色（surface / surfaceAlt）也必须跟着提，
-   * 否则 #171015 这种偏亮的底色和 #1A1A1E 的卡片几乎同亮度，卡片边界会消失。
+   * 卡片色（surface / surfaceAlt）必须比最亮的页底还亮一档，边界才立得住。
    */
   static pageBg(dark: boolean, tab: string): string {
     if (dark) {
       if (tab === 'home') {
-        return '#0F1318';      // 冷蓝，最接近原来的观感
+        return '#121317';
       }
       if (tab === 'songs') {
-        return '#191026';      // 偏紫
+        return '#151619';
       }
       if (tab === 'playlists') {
-        return '#0D1B15';      // 偏青绿
+        return '#111316';
       }
       if (tab === 'starred') {
-        return '#1D1117';      // 偏玫，呼应品牌红
+        return '#151417';
       }
-      return '#1E1911';        // 设置：偏暖棕（再亮一档卡片就浮不起来了）
+      return '#141516';
     }
     if (tab === 'home') {
-      return '#F0F2F6';
+      return '#F3F3F1';
     }
     if (tab === 'songs') {
-      return '#F4EFF9';
+      return '#F1F1F3';
     }
     if (tab === 'playlists') {
-      return '#EDF5F0';
+      return '#F2F3F1';
     }
     if (tab === 'starred') {
-      return '#FAEFEF';
+      return '#F4F2F2';
     }
-    return '#F8F2E6';
+    return '#F4F3F0';
   }
 
-  // 深色卡片比旧版亮一档（#1A1A1E → #232330）：五个界面的底色都提亮之后，
-  // 原来的卡片会和 starred 页那种偏亮的底色贴成一片，卡片边界就没了。
+  // 卡片：比页底亮一档的中性灰，沉稳不泛紫。
   static surface(dark: boolean): string {
-    return dark ? '#232330' : '#FFFFFF';  }
+    return dark ? '#1C1D22' : '#FFFFFF';
+  }
 
-  // 浅色下这里原来是米黄 #E6DECC。五个底色各自带一点色温之后，
-  // 一块米黄的色块摆在淡绿/淡粉底上会发脏，收成中性灰米，和哪个底色都处得来。
+  // 次级卡片 / 选中块：再亮一档。
   static surfaceAlt(dark: boolean): string {
-    return dark ? '#2D2D3A' : '#E8E5DC';  }
+    return dark ? '#26272E' : '#ECEAE4';
+  }
 
   static elevated(dark: boolean): string {
-    return dark ? '#2A2A33' : '#FFFFFF';  }
+    return dark ? '#23242B' : '#FFFFFF';
+  }
 
   // ---------------- 文字 ----------------
+  // 三级文字拉开明度差：主文清晰、次文可读、三级退到背景里。
   static text(dark: boolean): string {
-    return dark ? '#E8E8EC' : '#14141A';  }
+    return dark ? '#EDEDF1' : '#121216';
+  }
 
   static textSecondary(dark: boolean): string {
-    return dark ? '#8A8A94' : '#6B6B78';  }
+    return dark ? '#9A9AA4' : '#5F5F6B';
+  }
 
   static textTertiary(dark: boolean): string {
-    return dark ? '#5A5A64' : '#9A9AA6';  }
+    return dark ? '#61626C' : '#92929E';
+  }
 
   // ---------------- 品牌色 ----------------
+  // 品牌红是识别色，保持不变；只把饱和的辅助金色调柔一点，更耐看。
   static accent(dark: boolean): string {
-    return dark ? '#FF6470' : '#F0455A';  }
+    return dark ? '#FF6470' : '#F0455A';
+  }
 
   static accentSecondary(dark: boolean): string {
-    return dark ? '#FFC864' : '#E09B2D';  }
+    return dark ? '#E8B96A' : '#CE8F2E';
+  }
 
   static accentGradient(dark: boolean): string {
-    return dark ? '#FF6470' : '#F0455A';  }
+    return dark ? '#FF6470' : '#F0455A';
+  }
 
   static success(dark: boolean): string {
-    return dark ? '#4CAF7A' : '#2E9E68';  }
+    return dark ? '#57B98A' : '#2E9E68';
+  }
 
   // 半透明色：ARGB
   static divider(dark: boolean): string {
-    return dark ? '#1FFFFFFF' : '#14000000';  }
+    return dark ? '#1AFFFFFF' : '#12000000';
+  }
 
   static overlay(dark: boolean): string {
-    return dark ? '#99000000' : '#66000000';  }
+    return dark ? '#99000000' : '#66000000';
+  }
 
   static accentSoft(dark: boolean): string {
-    return dark ? '#20FF6470' : '#1AF0455A';  }
+    return dark ? '#1EFF6470' : '#18F0455A';
+  }
 
   static accentChip(dark: boolean): string {
-    return dark ? '#33FF6470' : '#26F0455A';  }
+    return dark ? '#30FF6470' : '#24F0455A';
+  }
 
   static accentBorder(dark: boolean): string {
-    return dark ? '#66FF6470' : '#59F0455A';  }
+    return dark ? '#63FF6470' : '#56F0455A';
+  }
+
+  /**
+   * 卡片阴影参数：给封面卡一层柔和投影，从「平贴」变「浮起」。
+   * 深色下投影更重更能立起来，浅色下轻一点避免脏。
+   */
+  static cardShadow(dark: boolean): ShadowOptions {
+    return {
+      radius: dark ? 12 : 10,
+      color: dark ? '#66000000' : '#1A101018',
+      offsetX: 0,
+      offsetY: dark ? 5 : 4
+    };
+  }
 }
 
 /** 切换明暗模式，返回切换后的状态 */

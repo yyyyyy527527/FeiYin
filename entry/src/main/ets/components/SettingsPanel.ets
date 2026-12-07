@@ -169,6 +169,7 @@ export struct SettingsPanel {
   @State private autoCache: boolean = true;
   @State private radio: boolean = true;
   @State private scrobble: boolean = true;
+  @State private smartShuffle: boolean = true;
   @State private volume: number = 80;
   /** 播放页外观：classic 经典玻璃版 / vinyl 唱片封套版 */
   @State private skin: PlayerSkin = 'classic';
@@ -206,6 +207,7 @@ export struct SettingsPanel {
     this.autoCache = s.autoCache;
     this.radio = s.radio !== false;
     this.scrobble = s.scrobble !== false;
+    this.smartShuffle = s.smartShuffle !== false;
     this.volume = s.volume;
     this.skin = Store.get().playerSkin;
     const cfg = Store.get().serverConfig;
@@ -484,6 +486,7 @@ export struct SettingsPanel {
     this.autoCache = s.autoCache;
     this.radio = s.radio !== false;
     this.scrobble = s.scrobble !== false;
+    this.smartShuffle = s.smartShuffle !== false;
     this.volume = s.volume;
     this.refreshListenStats();
     this.refreshTrackStats();
@@ -622,6 +625,7 @@ export struct SettingsPanel {
       volume: this.volume,
       radio: this.radio,
       scrobble: this.scrobble,
+      smartShuffle: this.smartShuffle,
       playerSkin: this.skin
     };
     await Store.get().saveSettings(settings);
@@ -648,6 +652,8 @@ export struct SettingsPanel {
       this.radio = v;
     } else if (key === 'scrobble') {
       this.scrobble = v;
+    } else if (key === 'smartShuffle') {
+      this.smartShuffle = v;
     }
     this.saveSettings();
   }
@@ -1073,6 +1079,16 @@ export struct SettingsPanel {
             on: this.radio,
             isDark: this.isDark,
             rowKey: 'radio',
+            onToggle: (k: string, v: boolean) => { this.applySwitch(k, v); }
+          })
+          Column().height(8)
+          SettingSwitchRow({
+            icon: this.isDark ? $r('app.media.ic_cycle_shuffle') : $r('app.media.ic_cycle_shuffle_d'),
+            title: '智能随机',
+            desc: '随机播放时收藏的歌更容易出现，刚听过的先靠后',
+            on: this.smartShuffle,
+            isDark: this.isDark,
+            rowKey: 'smartShuffle',
             onToggle: (k: string, v: boolean) => { this.applySwitch(k, v); }
           })
           Column().height(8)

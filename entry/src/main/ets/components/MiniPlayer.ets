@@ -2,6 +2,7 @@ import { curves } from '@kit.ArkUI';
 import { Theme, winWidth } from '../utils/Theme';
 import { APP_FONT, APP_FONT_BOLD } from '../utils/Fonts';
 import { Store } from '../store/Store';
+import { DEFAULT_ACCENT, tone } from '../utils/CoverColor';
 
 /** 两种形态高度一致，展开/收起时列表不会跳动 */
 const DISC: number = 60;
@@ -25,6 +26,8 @@ const SPIN_TICK: number = 100;
 @Component
 export struct MiniPlayer {
   @StorageProp('isDark') private isDark: boolean = true;
+  /** 封面主色：进度条与歌词高亮跟着当前歌曲走 */
+  @StorageProp('coverAccent') private coverAccent: string = DEFAULT_ACCENT;
   /** 智感握姿：'left' 时收起态唱片靠左，'right' 靠右 */
   @StorageProp('gripHand') private gripHand: string = 'right';
   @StorageLink('playerPlaying') @Watch('onPlayingChanged') private playing: boolean = false;
@@ -59,6 +62,12 @@ export struct MiniPlayer {
     // 进入页面时若已经在播放，稍等一下就收起（给一眼看清现在放的是什么）
     if (this.playing) {
       this.armCollapse(COLLAPSE_AFTER_PLAY);
+    }
+    // 冷启动自愈（2.6.38）：清除后台再进来，恢复出来的队列若有歌名、没封面
+    // （存档快照缺 coverArt，或恢复路径那次写入没有落上），
+    // 之后不会有任何路径再补写封面——挂载时发现缺口就向播放器要一次重推
+    if (this.title.length > 0 && this.coverUrl.length === 0) {
+      Store.get().player().repushCover();
     }
   }
 
@@ -174,6 +183,11 @@ export struct MiniPlayer {
     return w - 32;
   }
 
+  /** 封面主色，空值回落到品牌红；进度填充用它的低透明版，字用亮版 */
+  private inkAccent(): string {
+    return this.coverAccent.length > 0 ? this.coverAccent : Theme.accent(this.isDark);
+  }
+
   private progressWidth(): string {
     if (this.duration <= 0) {
       return '0%';
@@ -203,7 +217,7 @@ export struct MiniPlayer {
       Column() {
         Text('♪')
           .fontSize(size * 0.5).fontFamily(APP_FONT)
-          .fontColor(Theme.accent(this.isDark))
+          .fontColor(tone(this.inkAccent(), this.isDark ? 0.7 : 0.5))
       }
       .width(size).height(size)
       .backgroundColor(Theme.surfaceAlt(this.isDark))
@@ -233,7 +247,7 @@ export struct MiniPlayer {
         Column() {
           Text('♪')
             .fontSize(17).fontFamily(APP_FONT)
-            .fontColor(Theme.accent(this.isDark))
+            .fontColor(tone(this.inkAccent(), this.isDark ? 0.7 : 0.5))
         }
         .width(42).height(42).borderRadius(21)
         .backgroundColor(Theme.surfaceAlt(this.isDark))
@@ -296,23 +310,16 @@ export struct MiniPlayer {
 
           Row() {
             Stack({ alignContent: Alignment.Start }) {
-            // 胶囊底色：不做毛玻璃，直接给近乎不透明的实色 + 阴影立起来。
-            //
-            // 之前那层「半透明 + backdropBlur」有两个问题：
-            // ① 背景模糊根本没有生效（胶囊外层有 clip + 圆角，子层的 backdrop
-            //    采样不到页面内容），于是列表里压在胶囊下方的歌名/歌手就透上来，
-            //    和胶囊自己的歌名/歌词错开十几像素叠在一起——看上去就是
-            //    「上一首还在，重影」；
-            // ② 毛玻璃那层离屏合成在切歌时也不可靠，本身就可能留残影。
-            // 95% 不透明度下，背后的黑字只剩 5% 的对比，肉眼看不见；
-            // 磨砂那点质感在这个不透明度下本来也已经看不出来了。
+            // 胶囊底色现在是「淡玻璃」：半透明 + 容器级 backdropBlur，
+            // 具体说明见下方 .backgroundColor / .backdropBlur 处的注释。
+            // 进度填充层画在胶囊内部、底色之上，不参与背景模糊。
             if (this.expanded) {
               // 进度填充层：占满胶囊高度，宽度 = 播放进度。
               // 高度用 100% 而不是常量，跟着容器一起变，展开动画中途不会多出一截
               Row()
                 .width(this.progressWidth())
                 .height('100%')
-                .backgroundColor(this.isDark ? '#52FF6470' : '#40F0455A')
+                .backgroundColor(tone(this.inkAccent(), this.isDark ? 0.55 : 0.62, this.isDark ? 0.32 : 0.25))
 
               Row() {
                 this.cover(40, 10)
@@ -338,7 +345,7 @@ export struct MiniPlayer {
                     Text(s)
                       .fontSize(12).fontFamily(APP_FONT)
                       .fontColor(this.lyricLine.length > 0
-                        ? Theme.accent(this.isDark)
+                        ? tone(this.inkAccent(), this.isDark ? 0.72 : 0.48)
                         : Theme.textSecondary(this.isDark))
                       .width('100%')
                       .maxLines(1)
@@ -423,10 +430,16 @@ export struct MiniPlayer {
           .height(DISC)
           .borderRadius(this.expanded ? 20 : DISC / 2)
           .clip(true)
-          // 95% 不透明：背后的列表文字透不上来（见上方注释），
-          // 又比纯白/纯黑多一点点空气感，不至于像一块贴纸
-          .backgroundColor(this.isDark ? '#F2232330' : '#F2FFFFFF')
-          .border({ width: this.expanded ? 0.8 : 1, color: this.expanded ? Theme.divider(this.isDark) : '#33FFFFFF' })
+          // 玻璃质感（淡）：半透明底色 + 容器级 backdropBlur，和底部导航条同一套做法。
+          //
+          // 关键：backdropBlur 必须挂在胶囊容器自身（这一层），不能像早期那样挂在
+          // 子背景层——子层的 backdrop 在带 clip+圆角的容器里采样不到页面内容，
+          // 列表文字会原样透上来和胶囊文字叠成重影（历史上反复出现）。容器级的是
+          // 系统合成，列表内容被模糊掉，只剩淡淡透出，不会有清晰文字重影。
+          // 用 82% 不透明度的淡玻璃：质感含蓄，背后内容只透出一点，不喧宾夺主。
+          .backgroundColor(this.isDark ? '#D1232330' : '#DBFFFFFF')
+          .backdropBlur(this.expanded ? (this.isDark ? 16 : 14) : 0)
+          .border({ width: this.expanded ? 0.8 : 1, color: this.expanded ? (this.isDark ? '#1CFFFFFF' : '#B3FFFFFF') : '#33FFFFFF' })
           .shadow({ radius: 18, color: this.isDark ? '#99000000' : '#1F000000', offsetY: 4 })
           // 圆碟 ↔ 长条之间的变形不再挂 .animation()：
           // 补间改由 setExpanded() 里的 animateTo 负责（理由见那个方法）。

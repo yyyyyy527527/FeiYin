@@ -85,6 +85,7 @@ export class Store {
     songsSort: 'default',
     radio: true,
     scrobble: true,
+    smartShuffle: true,
     playerSkin: 'classic'
   };
   private _dav: WebDav | null = null;
@@ -878,6 +879,9 @@ export class Store {
       scrobble: settings.scrobble === undefined
         ? (prev.scrobble === undefined ? true : prev.scrobble)
         : settings.scrobble,
+      smartShuffle: settings.smartShuffle === undefined
+        ? (prev.smartShuffle === undefined ? true : prev.smartShuffle)
+        : settings.smartShuffle,
       // 播放页外观：同样只改自己关心的项，没给值沿用现值
       playerSkin: settings.playerSkin === undefined
         ? (prev.playerSkin === undefined ? 'classic' : prev.playerSkin)
@@ -1557,6 +1561,25 @@ export class Store {
     this.writeTrackCache(KEY_STARRED_CACHE, tracks);
   }
 
+  /**
+   * 清空收藏落盘缓存。writeTrackCache 有意不写空列表（怕空结果顶掉有效缓存），
+   * 所以当确认「一首收藏都没有」时必须显式删缓存，否则冷启动离线进喜爱页
+   * 会把已经取消的歌又显示出来。
+   */
+  clearStarredCache(): void {
+    const scope: string = this.cacheScope();
+    if (scope.length === 0 || !this.isSubsonic) {
+      return;
+    }
+    try {
+      const path: string = this._cacheDir + '/' + KEY_STARRED_CACHE + '_' + scope + '.json';
+      if (fs.accessSync(path)) {
+        fs.unlinkSync(path);
+      }
+    } catch (e) {
+    }
+  }
+
   private readTrackCache(base: string): Track[] {
     const scope: string = this.cacheScope();
     if (scope.length === 0 || !this.isSubsonic) {
@@ -1900,6 +1923,14 @@ export class Store {
     const s: Subsonic | null = this.subsonicClient();
     if (s === null) return false;
     return s.getSongStarred(songId);
+  }
+
+  /**
+   * 清掉某首歌的歌词缓存，让下一次 lyricsFor 强制重新请求。
+   * 用于「歌词获取失败，点击重试」：空结果也会被缓存，不清就会永远命中旧空结果。
+   */
+  invalidateLyrics(songId: string): void {
+    this._lyricCache.delete(songId);
   }
 
   /** 取歌词（带时间轴优先） */

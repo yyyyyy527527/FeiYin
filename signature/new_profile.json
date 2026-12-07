@@ -1,0 +1,35 @@
+{
+  "verifiedPassed": true,
+  "message": "OK",
+  "content": {
+    "version-name": "2.0.0",
+    "version-code": 2,
+    "uuid": "1be15464-134d-48e5-a36b-9e37f7c9d180",
+    "validity": {
+      "not-before": 1793867793,
+      "not-after": 1825403793
+    },
+    "type": "debug",
+    "bundle-info": {
+      "developer-id": "2850086000519744574",
+      "development-certificate": "-----BEGIN CERTIFICATE-----\nMIICxDCCAkugAwIBAgIOAP+7KVBnnAsxYqpuv+QwCgYIKoZIzj0EAwMwYjELMAkG\nA1UEBgwCQ04xDzANBgNVBAoMBkh1YXdlaTETMBEGA1UECwwKSHVhd2VpIENCRzEt\nMCsGA1UEAwwkSHVhd2VpIENCRyBEZXZlbG9wZXIgUmVsYXRpb25zIENBIEcyMB4X\nDTI2MTEwNTA4MzYzM1oXDTI3MTEwNTA4MzYzM1owdTELMAkGA1UEBhMCQ04xEjAQ\nBgNVBAoMCeadjuaYpeS5vjEcMBoGA1UECwwTMTcxNTE1MjYzMTY0ODc4MzQyNTE0\nMDIGA1UEAwwr5p2O5pil5Lm+KDE3MTUxNTI2MzE2NDg3ODM0MjUpXCxEZXZlbG9w\nbWVudDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMzIl/fCSxrf704pmNQLHtGD\nlSB1+WbMbpvgkIuqHNeWEQihj8WsK7spP+KThN6bWHhLWYLmcAAtaZCnOYYcQ0Kj\ngdEwgc4wHQYDVR0OBBYEFLLKd3YFlqIzeCUxwa5ls8EYxs0XMAwGA1UdEwEB/wQC\nMAAwHwYDVR0jBBgwFoAU216TsiPo0OT+cXpm6aRzR1t/814wWQYDVR0fBFIwUDBO\noEygSoZIaHR0cDovL2g1aG9zdGluZy1kcmNuLmRiYW5rY2RuLmNuL2NjaDUvY3Js\nL2hkcmNhZzIvSHVhd2VpQ0JHSERSRzJjcmwuY3JsMA4GA1UdDwEB/wQEAwIHgDAT\nBgNVHSUEDDAKBggrBgEFBQcDAzAKBggqhkjOPQQDAwNnADBkAjBdmM6hxaIvQdAI\nLPFQfYFNlofrtTpbuiZ2vu6tf5s8ddt3tGM8fpIRA/aNbQWrNqgCMH4R6M9xavAe\n3fGIpZ7AFkfnxsYyetj6z1UPPXlorda5hcR3kvNWdLxnu8RdidgJ7A==\n-----END CERTIFICATE-----\n",
+      "bundle-name": "com.limerence.feiyin",
+      "apl": "normal",
+      "app-feature": "hos_normal_app",
+      "app-identifier": "6917620983568967225"
+    },
+    "baseapp-info": {},
+    "permissions": {},
+    "debug-info": {
+      "device-ids": [
+        "CA88094F6C804F444A62669568F31D9A001324283AF2D4B57208EEED99BEA240"
+      ],
+      "device-id-type": "udid"
+    },
+    "acls": {
+      "allowed-acls": []
+    },
+    "app-privilege-capabilities": [],
+    "issuer": "app_gallery"
+  }
+}

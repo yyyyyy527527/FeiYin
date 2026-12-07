@@ -1,5 +1,6 @@
 import { curves } from '@kit.ArkUI';
 import { Theme, winWidth } from '../utils/Theme';
+import { DEFAULT_ACCENT } from '../utils/CoverColor';
 
 /** 底部导航的五个入口 */
 export type NavTab = 'home' | 'songs' | 'playlists' | 'starred' | 'settings';
@@ -32,6 +33,8 @@ interface NavItem {
 @Component
 export struct BottomNav {
   @StorageProp('isDark') private isDark: boolean = true;
+  /** 封面主色：导航选中态跟着当前歌曲走，没有封面时回落品牌色 */
+  @StorageProp('coverAccent') private coverAccent: string = DEFAULT_ACCENT;
   /** 智感握姿：'left' 时收起态圆钮靠左，'right' 靠右 */
   @StorageProp('gripHand') private gripHand: string = 'right';
   @StorageLink('playerPlaying') @Watch('onPlayingChanged') private playing: boolean = false;
@@ -124,6 +127,11 @@ export struct BottomNav {
     return list;
   }
 
+  /** 选中态强调色：优先封面主色，空值时退回品牌红 */
+  private navAccent(): string {
+    return this.coverAccent.length > 0 ? this.coverAccent : Theme.accent(this.isDark);
+  }
+
   private iconOf(it: NavItem, active: boolean): Resource {
     if (active) {
       return it.iconW;
@@ -155,7 +163,7 @@ export struct BottomNav {
           Column()
             .width(DISC).height(DISC)
             .borderRadius(DISC / 2)
-            .backgroundColor(Theme.accent(this.isDark))
+            .backgroundColor(this.navAccent())
 
           Image(this.selectedIcon())
             .width(20).height(20)
@@ -163,21 +171,27 @@ export struct BottomNav {
           Row() {
             ForEach(this.items(), (it: NavItem) => {
               Stack({ alignContent: Alignment.Center }) {
-                // 选中态底圆
-                // 用 spring 而不是固定时长：底圆从 0 长到 PILL 是个「弹出」动作，
-                // 弹簧末尾那点过冲正好是想要的果冻感；固定缓动到位太规矩、偏硬。
+                // 选中态底圆：固定尺寸，只切 scale + opacity（都是合成层属性，不触发布局）。
+                //
+                // 关键：动画必须短。之前用 springMotion(0.2, 0.7)，回弹本身要 ~200ms——
+                // 内容早已换完，用户却盯着底部圆点还在慢慢挪，这就是「导航栏切换慢」的真凶。
+                // 改成 70ms 固定缓动：2 帧到位，跟内容几乎同时落定；保留一点 scale 缩放，
+                // 不至于像硬开关那样生硬，但绝不再拖 200ms。
                 Column()
-                  .width(this.cur === it.key ? PILL : 0)
-                  .height(this.cur === it.key ? PILL : 0)
+                  .width(PILL).height(PILL)
                   .borderRadius(PILL / 2)
-                  .backgroundColor(Theme.accent(this.isDark))
+                  .backgroundColor(this.navAccent())
                   .opacity(this.cur === it.key ? 1 : 0)
-                  .animation({ curve: curves.springMotion(0.3, 0.7) })
+                  .scale({
+                    x: this.cur === it.key ? 1 : 0.4,
+                    y: this.cur === it.key ? 1 : 0.4
+                  })
+                  .animation({ duration: 70, curve: Curve.FastOutSlowIn })
 
                 Image(this.iconOf(it, this.cur === it.key))
                   .width(ICON).height(ICON)
                   .opacity(this.cur === it.key ? 1 : 0.55)
-                  .animation({ duration: 180, curve: Curve.FastOutSlowIn })
+                  .animation({ duration: 70, curve: Curve.FastOutSlowIn })
               }
               .layoutWeight(1)
               .height(NAV_H)
@@ -187,7 +201,7 @@ export struct BottomNav {
                 }
                 this.onUserAction();
               })
-            })
+            }, (it: NavItem) => it.key)
           }
           .width(this.barW())
           .height(NAV_H)
@@ -198,13 +212,18 @@ export struct BottomNav {
       .height(this.collapsed ? DISC : NAV_H)
       .borderRadius(this.collapsed ? DISC / 2 : NAV_H / 2)
       .clip(true)
+      // 强磨砂玻璃：半透明底色 + 容器级 backdropBlur（和 mini 条同款安全做法）。
+      // 底色压到 ~30%（原来是 55%）+ 模糊降到 14/13（原来是 30/26），
+      // 让下方内容的颜色真正透上来、磨砂但不糊——对齐视频里那种通透质感。
+      // backdropBlur 必须挂在胶囊容器自身，不能挂子层，否则采样不到页面会重影。
       .backgroundColor(this.collapsed
-        ? Theme.accent(this.isDark)
-        : (this.isDark ? '#8C232330' : '#8FFFFFFF'))
-      .backdropBlur(this.collapsed ? 0 : (this.isDark ? 30 : 26))
+        ? this.navAccent()
+        : (this.isDark ? '#4D232330' : '#52FFFFFF'))
+      .backdropBlur(this.collapsed ? 0 : (this.isDark ? 14 : 13))
       .border({
         width: this.collapsed ? 0 : 0.8,
-        color: this.collapsed ? '#00000000' : Theme.divider(this.isDark)
+        // 更亮的高光细边，强化玻璃"片"的立体感
+        color: this.collapsed ? '#00000000' : (this.isDark ? '#33FFFFFF' : '#FFFFFF')
       })
       .shadow({
         radius: 16,

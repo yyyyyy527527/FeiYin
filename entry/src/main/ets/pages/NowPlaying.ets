@@ -7,6 +7,7 @@ import { Motion } from '../utils/Motion';
 import { Theme, Fmt, toast, topInset, bottomInset } from '../utils/Theme';
 import { refreshSystemBar, holdScreenOn } from '../utils/WindowBar';
 import { ClockDial } from '../components/ClockDial';
+import { FavHeart } from '../components/TrackRows';
 import { pickCoverColor, tone, recolor, DEFAULT_ACCENT } from '../utils/CoverColor';
 
 /**
@@ -186,6 +187,8 @@ struct NowPlaying {
 
   private tickTimer: number = -1;
   private tickT: number = 0;
+  /** 转场结束后才启动装饰动画的延迟句柄（-1 表示没有在等） */
+  private sceneStartTimer: number = -1;
   /** 页面是否还活着（aboutToAppear 置真、aboutToDisappear 置假）。回到前台时据此决定要不要重启动画 */
   private pageAlive: boolean = false;
   /**
@@ -203,7 +206,14 @@ struct NowPlaying {
   @State private dragY: number = 0;
   @State private dragScale: number = 1;
   private dragFlying: boolean = false;
-  private flyTimer: number = -1;
+
+  // ---------------- 横滑切歌（跟手，与首页/统计页同一套时序） ----------------
+  /** 内容层横向位移（vp）：跟手时实时跟随手指，松手弹簧归零 */
+  @State private songSwipeX: number = 0;
+  /** 是否正在跟手/吸附过程：为 true 时内容层按 songSwipeX 偏移 */
+  private songSwiping: boolean = false;
+  /** 代次号：一次新的起手会让旧的 onFinish/兜底回调失效，避免连续甩动互相打架 */
+  private songSwipeSeq: number = 0;
 
   // ---------------- 歌词（当前句显示在场景下方） ----------------
   @State private lyrics: LyricLine[] = [];
@@ -468,7 +478,7 @@ struct NowPlaying {
     }
     this.isPlaying = p.isPlaying;
     this.isLoading = p.isLoading;
-    this.syncEq(p.isPlaying);
+    // EQ 动画延到进页转场结束后再启动，转场期间保持页面静止
     this.playPos = p.position;
     this.duration = p.duration;
     this.seekValue = p.position;
@@ -498,7 +508,11 @@ struct NowPlaying {
     p.onStateChange = (playing: boolean, loading: boolean) => {
       this.isPlaying = playing;
       this.isLoading = loading;
-      this.syncEq(playing);
+      // 后台时不启动 EQ 动画（锁屏/通知栏切播放会触发本回调），
+      // 但暂停态要照常 stopEq，避免旧动画残留。回前台由 onAppForeground 统一恢复。
+      if (this.appFg || !playing) {
+        this.syncEq(playing);
+      }
       // 播放中才常亮：暂停后放开，别让手机停在播放页一直亮着
       holdScreenOn(playing);
     };
@@ -532,11 +546,56 @@ struct NowPlaying {
       this.updateCurLine(p.livePosition);
     };
 
-    this.startSceneTick();
-    // 常亮：进页面时可能已经在放，先按当前播放态申请一次
+    // 场景动画（唱片旋转/音柱/EQ）延到进页转场结束后再启动：
+    // 转场期间若这些 @State 每 60~130ms 变化，系统无法对整页做快照，
+    // 含全屏 blur(30) 的重树会被迫逐帧重绘 —— 这正是进播放页掉帧的来源。
+    // 转场时长 MODAL_IN，留一点余量再启动。
     this.pageAlive = true;
+    this.scheduleSceneStart();
+    // 常亮：进页面时可能已经在放，先按当前播放态申请一次
     holdScreenOn(this.isPlaying);
   }
+
+  /** 进页转场结束后再启动唱片/音柱/EQ 动画，让转场期间页面保持静止 */
+  private scheduleSceneStart(): void {
+    if (this.sceneStartTimer >= 0) {
+      clearTimeout(this.sceneStartTimer);
+    }
+    this.sceneStartTimer = setTimeout(() => {
+      this.sceneStartTimer = -1;
+      // 转场未结束页面就被关掉：丢弃这次迟到的启动
+      if (!this.pageAlive) {
+        return;
+      }
+      // 这 300ms 内退到了后台就别启动场景动画（唱片/EQ/音柱每帧变化在后台纯耗电）；
+      // 回前台时 onAppForeground 会重新启动，不会漏。
+      if (!this.appFg) {
+        return;
+      }
+      this.startSceneTick();
+      this.syncEq(Store.get().player().isPlaying);
+    }, Motion.MODAL_IN + 30);
+  }
+
+  /**
+   * 从列表页回到播放页：重读一次当前曲目的收藏态（2.6.35）。
+   * 媒体库里点过收藏/取消收藏再回来，这里不重读的话红心还停在离开前的旧状态。
+   * 走 syncLiked 的服务器真值（换歌时同一条路径），不用本地收藏缓存——
+   * 那份缓存只在拉取「喜爱的歌」列表时落盘，刚点完可能是旧的。
+   * 首次进页不重读：aboutToAppear 的换歌回调已经同步过，再读一次是白跑。
+   */
+  onPageShow(): void {
+    if (!this.likedSyncSeen) {
+      this.likedSyncSeen = true;
+      return;
+    }
+    if (this.likedSongId.length > 0) {
+      this.syncLiked(this.likedSongId);
+    }
+  }
+
+  /** 是否已经历过一次 onPageShow（用于跳过首次进页的重复同步） */
+  private likedSyncSeen: boolean = false;
 
   aboutToDisappear(): void {
     // 回到列表页：系统栏图标按全局主题恢复
@@ -544,6 +603,11 @@ struct NowPlaying {
     // 离开播放页立刻交还常亮，列表页停留不该阻止系统息屏
     this.pageAlive = false;
     holdScreenOn(false);
+    // 若进页转场还没结束就退出了，撤掉还没触发的场景动画启动
+    if (this.sceneStartTimer >= 0) {
+      clearTimeout(this.sceneStartTimer);
+      this.sceneStartTimer = -1;
+    }
     if (this.tickTimer >= 0) {
       clearInterval(this.tickTimer);
       this.tickTimer = -1;
@@ -555,10 +619,8 @@ struct NowPlaying {
       this.orbitTimer = -1;
     }
     this.orbitReady = false;
-    if (this.flyTimer !== -1) {
-      clearTimeout(this.flyTimer);
-      this.flyTimer = -1;
-    }
+    // 飞出改由弹簧 onFinish 退路由（无定时器）；pageAlive 已在上面置 false，
+    // 迟到的回调会据此丢弃，不会重复退页
     // 音量还在防抖窗口里：立刻落一次，别让最后一档音量丢掉
     if (this.volSaveTimer !== -1) {
       clearTimeout(this.volSaveTimer);
@@ -683,6 +745,11 @@ struct NowPlaying {
       this.lyrics = res.lines;
       this.lyricsSynced = res.synced;
     } catch (e) {
+      // 旧歌的歌词请求失败晚到时，不能清空已经切好的新歌歌词。
+      // 成功分支已有 lyricsTrackId 守卫，catch 这里必须同样守卫。
+      if (this.lyricsTrackId !== track.id) {
+        return;
+      }
       this.lyrics = [];
       this.lyricsSynced = false;
       this.lyricsFailed = true;
@@ -699,6 +766,9 @@ struct NowPlaying {
     if (cur === null) {
       return;
     }
+    // 空歌词结果也会被缓存。不清掉这首歌的缓存，重试会永远命中旧的空结果，
+    // 「歌词获取失败，点重试」就成了摆设。
+    Store.get().invalidateLyrics(cur.id);
     this.lyricsTrackId = '';
     this.loadLyrics(cur);
   }
@@ -835,15 +905,98 @@ struct NowPlaying {
   }
 
   /**
-   * 左右横滑切歌（Apple Music 的经典交互）：向左滑 = 下一首，向右滑 = 上一首。
-   * 阈值 70vp：太敏感会在调进度条时误切，太钝又像「没手势」。
+   * 左右横滑切歌（跟手版）：向左滑 = 下一首，向右滑 = 上一首。
+   * 与首页/统计页的切屏时序对齐：起手即锁方向、手指在动内容就跟着动、
+   * 松手过半或够快就切歌且不押在动画 onFinish 上，另有 500ms 兜底。
    */
-  private swipeToTrack(dx: number): void {
-    if (dx <= -70) {
-      Store.get().player().next();
-    } else if (dx >= 70) {
-      Store.get().player().prev();
+
+  /** 起手：开一代跟手，清掉上一次可能残留的位移 */
+  private beginSongSwipe(): void {
+    this.songSwipeSeq += 1;
+    this.songSwiping = false;
+    this.songSwipeX = 0;
+  }
+
+  /**
+   * 跟手更新：内容按手指位移做阻尼跟随（0.42），封顶 ±28% 屏宽。
+   * 阻尼让内容慢半拍于手指，是「卡片被拖住」的手感；不封顶会滑出屏幕露黑边。
+   */
+  private updateSongSwipe(dx: number): void {
+    if (!this.songSwiping && Math.abs(dx) > 1) {
+      this.songSwiping = true;
     }
+    if (!this.songSwiping) {
+      return;
+    }
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 360);
+    const cap: number = w * 0.28;
+    const raw: number = dx * 0.42;
+    this.songSwipeX = Math.max(-cap, Math.min(cap, raw));
+  }
+
+  /**
+   * 松手：过半（28% 屏宽）或够快（手速 > 700 且已滑出 12%）就切歌。
+   * 切歌在判定这一刻就发出，不押弹簧 onFinish——弹簧过冲/被打断时
+   * onFinish 常不触发，押在上面会「看着滑过去了却没切歌」。
+   * 随后无论切不切，都用继承手速的弹簧把内容弹归零。
+   */
+  private endSongSwipe(dx: number, vx: number): void {
+    if (!this.songSwiping) {
+      return;
+    }
+    this.songSwiping = false;
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 360);
+    const far: boolean = Math.abs(dx) > w * 0.28;
+    const fast: boolean = Math.abs(vx) > 700 && Math.abs(dx) > w * 0.12;
+    const seq: number = this.songSwipeSeq;
+    const fromX: number = this.songSwipeX;
+    const ctx = this.getUIContext();
+    if (far || fast) {
+      // 立即切歌：dx<0 下一首，dx>0 上一首
+      if (dx < 0) {
+        Store.get().player().next();
+      } else {
+        Store.get().player().prev();
+      }
+    }
+    // 归位：位移 fromX → 0，归一化初速方向按「目标-当前」取，与手速一致
+    const vNorm: number = Math.abs(fromX) > 1 ? vx / (0 - fromX) : 0;
+    const p: AnimateParam = Motion.modalSpring(vNorm);
+    p.onFinish = () => {
+      if (seq !== this.songSwipeSeq) {
+        return;
+      }
+      this.songSwipeX = 0;
+    };
+    ctx.animateTo(p, () => {
+      this.songSwipeX = 0;
+    });
+    // 兜底：弹簧 onFinish 万一不触发也要归零，避免内容一直挂在偏移位置
+    setTimeout(() => {
+      if (seq !== this.songSwipeSeq) {
+        return;
+      }
+      this.songSwipeX = 0;
+    }, 500);
+  }
+
+  /** 手势被打断（系统返回等）：温和弹回，不继承手速、不切歌 */
+  private cancelSongSwipe(): void {
+    if (!this.songSwiping) {
+      return;
+    }
+    this.songSwiping = false;
+    const seq: number = ++this.songSwipeSeq;
+    const p: AnimateParam = Motion.modalSpring(0);
+    p.onFinish = () => {
+      if (seq !== this.songSwipeSeq) {
+        return;
+      }
+      this.songSwipeX = 0;
+    };
+    this.getUIContext().animateTo(p, () => {
+      this.songSwipeX = 0;
+    });
   }
 
   /**
@@ -935,54 +1088,89 @@ struct NowPlaying {
     this.dragScale = 1 - Math.min(d / h, 1) * 0.06;
   }
 
-  /** 松手：够远 / 够快就走，否则弹回原位 */
+  /**
+   * 松手：够远 / 够快就走，否则弹回原位。
+   *
+   * 按鸿蒙动效规范，离手用弹簧并「继承松手速度」——拖拽期间 dragY 是逐帧直接赋值、
+   * 不在动画里，springMotion 拿不到手速，所以用 interpolatingSpring 显式传归一化初速：
+   *   · 快速下抛：即使距离不够，也会顺势继续下行走掉（更跟手）；
+   *   · 慢速松手：初速接近 0，被弹簧温和吸回原位。
+   * velocity 归一化的分母是属性改变量（vp）：回弹为 d，飞出为 h-d。
+   */
   private endDrag(dy: number, vy: number): void {
     if (this.dragFlying) {
       return;
     }
     const h: number = Number(AppStorage.get<number>('winHeight') ?? 780);
     const d: number = Math.max(0, dy);
-    if (d > h * 0.22 || (vy > 900 && d > 24)) {
-      this.flyOut();
+    // 继承手速后：下抛够快（vy 大）即使距离不足也判定飞出，手感更连贯
+    if (d > h * 0.22 || (vy > 700 && d > 20)) {
+      this.flyOut(vy);
       return;
     }
-    this.getUIContext().animateTo(Motion.modalSnapBack(), () => {
+    // 弹回：属性从 d → 0，向下为正的手速要让它继续向下一点再回弹，故 velocity 取正
+    const vNorm: number = d > 1 ? vy / d : 0;
+    this.getUIContext().animateTo(Motion.modalSpring(vNorm), () => {
       this.dragY = 0;
       this.dragScale = 1;
     });
   }
 
-  /** 松手后飞出屏幕；页面完全离屏后才退路由（防系统转场把页面拽回原位再滑一遍） */
-  private flyOut(): void {
+  /**
+   * 松手后飞出屏幕；页面完全离屏后才退路由（防系统转场把页面拽回原位再滑一遍）。
+   *
+   * 弹簧的时长由物理参数和初速决定、不由 duration 控制，所以退路由不能再用固定
+   * setTimeout（早于动画结束就 back 会被拽回）。改在 onFinish 里退，与动画同一时间轴。
+   * 飞出同样继承手速：属性从 dragY → h，归一化 velocity = vy / (h - dragY)。
+   */
+  private flyOut(vy: number): void {
     if (this.dragFlying) {
       return;
     }
     this.dragFlying = true;
+    // 飞出/退场期间停掉装饰动画：让页面内容静止，系统能对整页做快照，转场不掉帧。
+    // 音频由 PlayerCore 独立驱动，停这些纯视觉定时器不影响播放。
+    this.stopSceneTick();
+    this.stopEq();
     const h: number = Number(AppStorage.get<number>('winHeight') ?? 780);
     const remain: number = Math.max(1, h - this.dragY);
-    const ms: number = Math.round(Math.min(240, Math.max(120, remain / 2)));
-    this.getUIContext().animateTo(Motion.modalFling(ms), () => {
-      this.dragY = h;
-      this.dragScale = 0.92;
-    });
-    this.flyTimer = setTimeout(() => {
-      this.flyTimer = -1;
+    const vNorm: number = vy > 0 ? vy / remain : 0;
+    const flyParam: AnimateParam = Motion.modalSpring(vNorm);
+    flyParam.onFinish = () => {
+      // 页面已销毁 / 已在飞出中：丢弃迟到的回调，避免重复退页
+      if (!this.pageAlive || !this.dragFlying) {
+        return;
+      }
+      this.dragFlying = false;
       try {
         Router.back('pages/SubsonicLibrary');
       } catch (e) {
-        this.dragFlying = false;
+        // 退路由失败：把页面弹回原位，让用户还能继续操作
         this.getUIContext().animateTo(Motion.modalSnapBack(), () => {
           this.dragY = 0;
           this.dragScale = 1;
         });
+        // 页面没退成，恢复刚停掉的装饰动画
+        if (this.pageAlive) {
+          this.startSceneTick();
+          this.syncEq(Store.get().player().isPlaying);
+        }
       }
-    }, ms + 16);
+    };
+    this.getUIContext().animateTo(flyParam, () => {
+      this.dragY = h;
+      this.dragScale = 0.92;
+    });
   }
 
   onBackPress(): boolean {
+    // 飞出动画进行中吞掉返回，防止系统把页面拽回原位再滑一遍
     if (this.dragFlying) {
       return true;
     }
+    // 其余返回（返回键 / 系统手势）交给系统默认动画：
+    // 之前拦截后走自定义弹簧，用户反馈太快，且飞出结束接系统转场的瞬间
+    // 会闪一帧空白过渡。系统默认的返回动画节奏和衔接都是原生的，最稳。
     return false;
   }
 
@@ -2665,14 +2853,12 @@ struct NowPlaying {
         .alignItems(HorizontalAlign.Start)
         .margin({ left: 10 })
 
-        // 收藏（参考稿 tabs 的位置）
-        Image(this.liked
-          ? $r('app.media.ic_heart_f')
-          : $r('app.media.ic_heart'))
-          .width(20).height(20)
-          .fillColor(this.liked ? '#E8606E' : '#CBD7E7')
-          .margin({ left: 8 })
-          .onClick(() => {
+        // 收藏（参考稿 tabs 的位置）——2.6.35 换成带 pop/涟漪动效的红心
+        FavHeart({
+          liked: this.liked,
+          iconSize: 20,
+          themeIcons: false,
+          onToggle: () => {
             // 没有曲目（队列被清空、刚好切歌中）时不要假装收藏成功
             const sid: string = this.likedSongId;
             if (sid.length === 0) {
@@ -2682,16 +2868,25 @@ struct NowPlaying {
             this.liked = next;
             toast(next ? '已收藏' : '已取消收藏');
             AppStorage.setOrCreate('starredDirty', true);
+            // 2.6.36：系统媒体卡片（锁屏/控制中心）的红心要跟着亮/灭。
+            // 之前这里只改页面自己的状态、直接请求服务器，从不过 PlayerCore，
+            // AVSession 不知道这回事，控制中心的喜爱按钮就一直是旧状态——
+            // 只有媒体库/锁屏入口的收藏是同步的，播放页这个按钮成了唯一的旁路。
+            Store.get().player().syncFavoriteFromExternal(sid, next);
             const call: Promise<boolean> = next
               ? Store.get().starSong(sid)
               : Store.get().unstarSong(sid);
             call.then((ok: boolean) => {
               if (!ok) {
                 this.liked = !next;
+                // 回滚也要带上系统卡片，否则按钮回去了、控制中心还亮着
+                Store.get().player().syncFavoriteFromExternal(sid, !next);
                 toast('操作失败，请检查网络');
               }
             });
-          })
+          }
+        })
+        .margin({ left: 8 })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -2803,10 +2998,13 @@ struct NowPlaying {
   /**
    * 页面转场：整屏从底部推上来，返回时整屏滑下去（纵向模态）。
    */
+  /**
+   * 页面转场：进入保留纵向模态（整屏从底部推上来，对应「从迷你条长出来」的来源）；
+   * 退出不再自定义——自定义的退出要么太快（弹簧）、要么衔接处闪一帧空白，
+   * 返回动画交给系统默认，节奏与系统手势原生一致。
+   */
   pageTransition() {
     PageTransitionEnter({ duration: Motion.MODAL_IN, curve: Curve.Friction })
-      .translate({ y: '100%' })
-    PageTransitionExit({ duration: Motion.MODAL_OUT, curve: Curve.Friction })
       .translate({ y: '100%' })
   }
 
@@ -2881,7 +3079,7 @@ struct NowPlaying {
             this.archiveRow()
           }
 
-          // 控制台
+          // 控制台：三套皮肤共用玻璃控制台
           Column() {
             this.deck()
           }
@@ -2916,12 +3114,23 @@ struct NowPlaying {
               this.endDrag(0, 0);
             })
         )
-        // 横滑切歌：挂在同一层，控制台区域由下面的手势裁判统一让位
+        // 横滑切歌：挂在同一层，控制台区域由下面的手势裁判统一让位。
+        // distance 2 + 起手即更新：起手几乎零延迟跟手（与首页切屏同一套）。
         .gesture(
-          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 20 })
+          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 2 })
             .tag('swipe-track')
+            .onActionStart((e: GestureEvent) => {
+              this.beginSongSwipe();
+              this.updateSongSwipe(Number(e.offsetX));
+            })
+            .onActionUpdate((e: GestureEvent) => {
+              this.updateSongSwipe(Number(e.offsetX));
+            })
             .onActionEnd((e: GestureEvent) => {
-              this.swipeToTrack(Number(e.offsetX));
+              this.endSongSwipe(Number(e.offsetX), Number(e.velocityX));
+            })
+            .onActionCancel(() => {
+              this.cancelSongSwipe();
             })
         )
         // 控制台区域让位：从卡内起手的下拉手势直接拒绝，
@@ -2939,10 +3148,13 @@ struct NowPlaying {
           return GestureJudgeResult.CONTINUE;
         })
       }
+      // 横滑切歌跟手：内容层（模糊背景 + 前景）随手指横移。
+      // 纯色垫底在最外层、不跟着动，横滑露出的就是它（列表页底色），不会露黑边。
+      .translate({ x: this.songSwipeX })
       .width('100%').height('100%')
     }
     .width('100%').height('100%')
-    // 下拉跟手的视觉：位移 + 轻缩 + 圆角随位移长出来
+    // 下拉跟手的视觉：位移 + 轻缩 + 圆角随位移长出来（与横滑 x 分挂两层，互不干扰）
     .translate({ y: this.dragY })
     .scale({ x: this.dragScale, y: this.dragScale })
     .borderRadius(Math.min(this.dragY / 160, 1) * Motion.MODAL_RADIUS)

@@ -191,13 +191,14 @@ export struct SearchPage {
     this.lastAsked = word;
     try {
       const r = await Store.get().search(word);
-      this.remoteSongs = r.songs;
-      this.remoteAlbums = r.albums;
-      // 竞态保护：返回时输入已经变了就不覆盖界面（原始结果仍留着给过滤用）
+      // 竞态保护：返回时输入已经变了就整个丢弃，包括 remoteSongs/remoteAlbums。
+      // 之前这两个在判断之前就写了——旧词的结果会污染本地过滤用的原始缓存，
+      // 而且旧请求的 searching=false 还会提前关掉仍在飞的新请求的 loading。
       if (word !== this.q.trim()) {
-        this.searching = false;
         return;
       }
+      this.remoteSongs = r.songs;
+      this.remoteAlbums = r.albums;
       this.albums = r.albums;
       this.results = r.songs;
       if (this.picked.length > 0) {
@@ -209,8 +210,14 @@ export struct SearchPage {
         this.history = Store.get().searchHistory();
       }
     } catch (err) {
-      toast('搜索失败');
+      // 只有当前词的请求才提示失败；旧请求失败不该弹 toast、也不该关掉新请求的 loading
+      if (word === this.q.trim()) {
+        toast('搜索失败');
+        this.searching = false;
+      }
+      return;
     }
+    // 竞态时上面已 return，能走到这里说明是当前词，可以安全关 loading
     this.searching = false;
   }
 

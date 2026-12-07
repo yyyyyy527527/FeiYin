@@ -3,12 +3,14 @@ import media from '@ohos.multimedia.media';
 import audio from '@ohos.multimedia.audio';
 import fs from '@ohos.file.fs';
 import avSession from '@ohos.multimedia.avsession';
-import { Track, RepeatMode, PlayMode, LyricLine } from '../model/Models';
+import { Track, RepeatMode, PlayMode, LyricLine, SongProbe } from '../model/Models';
 import { WebDav } from '../net/WebDav';
 import { Subsonic } from '../net/Subsonic';
 import { Store } from '../store/Store';
 import { MediaSession } from './MediaSession';
 import { FormSync } from '../utils/FormSync';
+import { pickCoverColor, DEFAULT_ACCENT } from '../utils/CoverColor';
+import { toast } from '../utils/Theme';
 
 type PlayerState = 'idle' | 'initialized' | 'prepared' | 'playing' | 'paused' | 'completed' | 'error';
 
@@ -67,6 +69,17 @@ export class PlayerCore {
   private favTrackId: string = '';
   private shuffledOrder: number[] = [];
   private loadingTrack: Track | null = null;
+  /** 加载看门狗：同一首歌 25 秒还没出声就判定挂在半死连接上，交给统一失败出口 */
+  private loadWatchdog: number = -1;
+  /** 播放冻结看门狗：playing 态下进度最后一次变化的时间戳（ms）与值 */
+  private stallPos: number = -1;
+  private stallSinceMs: number = 0;
+  /** 冻结自救已尝试次数：seek 重拉最多两次，仍卡死就自动跳下一首 */
+  private stallKicks: number = 0;
+  /** 自救动作执行中标记，防止 200ms tick 反复叠加触发 */
+  private stallBusy: boolean = false;
+  /** stallBusy 置位的时间戳：seek/play 在半死连接上可能永不返回，超过 5s 强制解锁 */
+  private stallBusyAt: number = 0;
   private media: MediaSession | null = null;
   // 当前曲目的歌词缓存：给灵动岛/迷你条同步当前歌词行
   private lyricLines: LyricLine[] = [];
@@ -84,6 +97,16 @@ export class PlayerCore {
    * 免得打断解除后系统又把他刚做的操作覆盖回去。
    */
   private interrupted: boolean = false;
+  /**
+   * 全局输出设备监听是否已绑定。AudioSessionManager 是进程级单例，
+   * 只需绑一次，不像 audioInterrupt 每次新建 player 都要重绑。
+   */
+  private outputWatchBound: boolean = false;
+  /**
+   * 设备切换触发暂停的去抖时间戳。一次耳机断开会连发多个
+   * currentOutputDeviceChanged（推荐 STOP），只认第一次，避免重复暂停。
+   */
+  private lastDeviceStopAt: number = 0;
   /**
    * 最近一次「暂停是被动发生的」原因。空串表示用户主动暂停。
    * 界面据此显示「已被其他应用暂停」之类的提示，而不是让人以为 App 自己抽风了。
@@ -143,6 +166,15 @@ export class PlayerCore {
   private scrobbledId: string = '';
   /** 本次开播的时间戳，作为 scrobble 的 time 字段 */
   private scrobbleAt: number = 0;
+
+  // ---------------- 封面染色（全局主题）----------------
+  /** 已取过色的封面 URL（小图）。同一首歌 notifyState 会被调用几十次，只认 URL 变化才取一次色 */
+  private accentSrc: string = '';
+  /**
+   * 已写入 AppStorage 的曲目 id。标题/歌手/封面按曲目缓存，
+   * 一首歌内 notifyState 几十次只写一次，避免所有 @StorageLink 行逐行刷新。
+   */
+  private storageTrackId: string = '';
 
   onStateChange: ((playing: boolean, loading: boolean) => void) | null = null;
   onTrackChange: ((track: Track | null) => void) | null = null;
@@ -437,17 +469,32 @@ export class PlayerCore {
     }
   }
 
+  /**
+   * 重建随机顺序表。
+   * 开了「智能随机」时用加权洗牌替代纯 Fisher-Yates：
+   *   · 收藏过的歌（本地收藏缓存）权重高，更容易排到前面；
+   *   · 最近两天播过的歌权重压低，刚听完就再听到一遍的体验最差；
+   *   · 其余权重 1。
+   * 超大队列（>1500 首）退回纯随机——加权采样是 O(n²)，在这个量级会卡顿；
+   * 1000 首以内实测毫秒级完成，都发生在点播放/切随机这类用户动作上，可接受。
+   */
   private rebuildShuffleOrder(): void {
     const order: number[] = [];
     for (let i = 0; i < this.queue.length; i++) {
       order.push(i);
     }
-    // Fisher-Yates
-    for (let i = order.length - 1; i > 0; i--) {
-      const j: number = Math.floor(Math.random() * (i + 1));
-      const tmp: number = order[i];
-      order[i] = order[j];
-      order[j] = tmp;
+    const smart: boolean = this.queue.length > 1 && this.queue.length <= 1500 &&
+      Store.get().settings.smartShuffle !== false;
+    if (smart) {
+      this.weightedShuffle(order);
+    } else {
+      // Fisher-Yates
+      for (let i = order.length - 1; i > 0; i--) {
+        const j: number = Math.floor(Math.random() * (i + 1));
+        const tmp: number = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
     }
     // 把当前曲目放第一位
     if (this.index >= 0) {
@@ -459,6 +506,59 @@ export class PlayerCore {
       }
     }
     this.shuffledOrder = order;
+  }
+
+  /**
+   * 加权洗牌（不放回加权抽样）：每轮按权重随机挑一首放进结果。
+   * 权重来自两类本地数据，不发网络请求：
+   *   · 收藏缓存 loadStarredCache()——收藏列表页拉过一次后落盘的那份；
+   *   · 最近播放 recentEntries()——48 小时内播过的压权重。
+   * 没有收藏缓存/最近播放时权重全部相等，退化为普通随机，行为不受影响。
+   */
+  private weightedShuffle(order: number[]): void {
+    const st: Store = Store.get();
+    const starred: Set<string> = new Set();
+    const stars: Track[] = st.loadStarredCache();
+    for (const t of stars) {
+      starred.add(t.id);
+    }
+    const recent: Set<string> = new Set();
+    const now: number = Date.now();
+    for (const e of st.recentEntries()) {
+      if (now - e.at <= 48 * 3600 * 1000) {
+        recent.add(e.track.id);
+      }
+    }
+    const pool: number[] = [];
+    const weights: number[] = [];
+    let total: number = 0;
+    for (let i = 0; i < order.length; i++) {
+      const t: Track | undefined = this.queue[i];
+      let w: number = 1.0;
+      if (t !== undefined && starred.has(t.id)) {
+        w = 3.0;
+      } else if (t !== undefined && recent.has(t.id)) {
+        w = 0.35;
+      }
+      pool.push(i);
+      weights.push(w);
+      total += w;
+    }
+    for (let out = 0; out < order.length; out++) {
+      let r: number = Math.random() * total;
+      let pick: number = pool.length - 1;
+      for (let k = 0; k < pool.length; k++) {
+        r -= weights[k];
+        if (r <= 0) {
+          pick = k;
+          break;
+        }
+      }
+      order[out] = pool[pick];
+      total -= weights[pick];
+      pool.splice(pick, 1);
+      weights.splice(pick, 1);
+    }
   }
 
   /** 设置播放队列并从指定曲目开始 */
@@ -575,6 +675,48 @@ export class PlayerCore {
     return this.queue.length;
   }
 
+  /**
+   * 队列拖拽重排（队列页长按拖动）。
+   * 与 removeAt 同样的三条约束：
+   *  1. 移动当前曲目 → index 跟着走，正在响的不受影响；
+   *  2. 移动区间夹住当前曲目 → index 补一位偏移，否则会串到别的歌；
+   *  3. 随机表存的是位置下标，整体按同一张映射搬移——
+   *     重排只改变列表展示顺序，随机模式下的播放顺序保持不变。
+   */
+  moveInQueue(from: number, to: number): void {
+    const n: number = this.queue.length;
+    if (from === to || from < 0 || to < 0 || from >= n || to >= n) {
+      return;
+    }
+    const moved: Track = this.queue[from];
+    this.queue.splice(from, 1);
+    this.queue.splice(to, 0, moved);
+    if (this.shuffle) {
+      // 位置映射：from → to；from..to 之间的整体向 from 方向挪一位
+      const mapped: number[] = [];
+      for (const i of this.shuffledOrder) {
+        if (i === from) {
+          mapped.push(to);
+        } else if (from < to && i > from && i <= to) {
+          mapped.push(i - 1);
+        } else if (to < from && i >= to && i < from) {
+          mapped.push(i + 1);
+        } else {
+          mapped.push(i);
+        }
+      }
+      this.shuffledOrder = mapped;
+    }
+    if (this.index === from) {
+      this.index = to;
+    } else if (from < to && this.index > from && this.index <= to) {
+      this.index = this.index - 1;
+    } else if (to < from && this.index >= to && this.index < from) {
+      this.index = this.index + 1;
+    }
+    this.persistQueue();
+  }
+
   /** 清空队列并停止播放（队列页右上角「清空」） */
   async clearQueue(): Promise<void> {
     this.queue = [];
@@ -584,10 +726,13 @@ export class PlayerCore {
     Store.get().clearQueue().catch(() => {
     });
     await this.stopAtEnd();
-    // 队列空了，迷你条/卡片上还挂着上一首的歌名与封面就说不通了：
-    // 它会一直占着底部，点播放又什么都不发生。这里把全局展示字段一起清掉，
-    // MiniPlayer 拿到空标题后自己会整块收起。
-    this.clearNowPlayingInfo();
+    // 清空后迷你条保留：继续显示最后一首歌（暂停态），直到播新歌自然替换。
+    // 之前这里会抹掉标题/封面（clearNowPlayingInfo），迷你条跟着整块消失——
+    // 但 stopAtEnd 已经把「停止」这件事通过 playerPlaying 同步给了迷你条和卡片，
+    // 歌名保留着只是「最后听过什么」的记忆，不是「还在播」的错误暗示。
+    // 注意 storageTrackId 也要重置：否则重播同一首时 notifyState 认为标题已写过
+    // 而跳过写入，一旦展示字段被任何路径清空过，迷你条就永远回不来。
+    this.storageTrackId = '';
   }
 
   /**
@@ -599,6 +744,8 @@ export class PlayerCore {
     AppStorage.setOrCreate('playerTitle', '');
     AppStorage.setOrCreate('playerArtist', '');
     AppStorage.setOrCreate('playerCoverUrl', '');
+    AppStorage.setOrCreate('coverAccent', DEFAULT_ACCENT);
+    this.accentSrc = '';
     AppStorage.setOrCreate('playerPosition', 0);
     AppStorage.setOrCreate('playerDuration', 0);
     AppStorage.setOrCreate('playerPlaying', false);
@@ -695,6 +842,13 @@ export class PlayerCore {
         await this.avPlayer.pause();
       } catch (e) {
       }
+      // 进度归零必须真的 seek 回去：只改内存位置的话，界面显示 0:00，
+      // 按播放键却从旧位置续播（清空队列后重播、或播完整张专辑再点播放时，
+      // 进度条会从 0 跳回中途），观感就是「进度乱了」。
+      try {
+        await this.avPlayer.seek(0);
+      } catch (e) {
+      }
     }
     this.stopPosTimer();
     this.state = 'paused';
@@ -742,6 +896,28 @@ export class PlayerCore {
     this.loadingTrack = track;
     this.notifyState();
     this.notifyTrack(track);
+    // 新一次加载：清掉上一首可能残留的看门狗与冻结跟踪
+    if (this.loadWatchdog >= 0) {
+      clearTimeout(this.loadWatchdog);
+      this.loadWatchdog = -1;
+    }
+    this.stallPos = -1;
+    this.stallSinceMs = 0;
+    this.stallKicks = 0;
+    // 加载看门狗：AVPlayer 的 prepare/取流挂在半死连接上时既不报错也不换状态，
+    // 界面会永远转圈、整场聆听停在这一首。25 秒还没出声就交给统一失败出口
+    // （必要时还能走转码降级），让用户拿到可操作的状态而不是无限等待。
+    this.loadWatchdog = setTimeout(() => {
+      this.loadWatchdog = -1;
+      // 已经出声 / 切到别的歌 / 用户手动暂停：都算正常，不判超时
+      if (this.loadingTrack === null || this.loadingTrack.id !== track.id) {
+        return;
+      }
+      if (this.state === 'playing' || this.state === 'paused' || this.state === 'completed') {
+        return;
+      }
+      this.handlePlayFailure('加载超时', 'timeout');
+    }, 25000);
     // 会话初始化不挡起播：MediaSession.init 要跨进程建通道，首次能吃掉 100ms 以上。
     // 起播只关心「多久出声」，系统卡片晚一两帧更新看不出来，好了再补一次元数据。
     this.ensureSessionAsync();
@@ -911,6 +1087,8 @@ export class PlayerCore {
 
   /** 首次播放时创建媒体会话，把系统侧的控制命令接到播放器上 */
   private async ensureSession(): Promise<void> {
+    // 摘下耳机自动暂停：跟随首次播放挂载，全局只需绑一次
+    this.bindOutputDeviceWatch();
     if (this.media !== null) {
       return;
     }
@@ -1015,6 +1193,53 @@ export class PlayerCore {
     if (this.onFavChange !== null) {
       this.onFavChange(fav);
     }
+  }
+
+  /**
+   * 重推当前曲目的展示信息（迷你条冷启动自愈，2.6.38）。
+   *
+   * 场景：清除后台后冷启动，restoreQueue 在 onCreate 里把标题/封面写进 AppStorage，
+   * 但迷你条实际显示时可能只有歌名没有封面——存档快照里的这首歌恰好缺 coverArt
+   * （老版本存档、个别来源的歌曲），notifyState 写出去的封面就是空串，而且
+   * storageTrackId 的单曲缓存让后续任何 notifyState 都不会再补写这一条。
+   *
+   * 调用方：MiniPlayer.aboutToAppear 发现「有歌名、没封面」时主动要一次。
+   * coverArt 本来就有时只是重推一遍 AppStorage（开销一次字符串写入）；
+   * 确实缺失时再异步问服务器要一次最新详情补上，顺便落进存档。
+   */
+  repushCover(): void {
+    const t: Track | null = this.currentTrack;
+    if (t === null) {
+      return;
+    }
+    // 单曲缓存不重置的话，notifyState 会认为「这首写过」而整段跳过
+    this.storageTrackId = '';
+    this.notifyState();
+    if (t.coverArt.length > 0) {
+      return;
+    }
+    const s: Subsonic | null = Store.get().subsonicClient();
+    if (s === null) {
+      return;
+    }
+    const songId: string = t.id;
+    s.probeSong(songId).then((p: SongProbe) => {
+      if (p.state !== 'ok' || p.track === null) {
+        return;
+      }
+      const cur: Track | null = this.currentTrack;
+      if (cur === null || cur.id !== songId) {
+        return;
+      }
+      if (p.track.coverArt.length > 0 && cur.coverArt !== p.track.coverArt) {
+        cur.coverArt = p.track.coverArt;
+        // 存档同步补上，下次冷启动恢复直接就有封面
+        this.persistQueue();
+        this.storageTrackId = '';
+        this.notifyState();
+      }
+    }).catch(() => {
+    });
   }
 
   /**
@@ -1188,7 +1413,7 @@ export class PlayerCore {
         // 那时设的音量不一定落到新会话上
         player.setVolume(this.volumeLevel);
         // 网络流播先给足缓冲，避免网速抖动时出现偶发卡顿（只能在 initialized 状态设置）
-        await this.applyBufferStrategy(player);
+        await this.applyBufferStrategy(player, source, track);
         // prepare 抛错时若不管，这是一个没人接的 Promise：
         // 界面会永远停在「加载中」，既不报错也不能重试。必须自己接住
         try {
@@ -1220,6 +1445,19 @@ export class PlayerCore {
         this.startPosTimer();
         try {
           await player.play();
+        } catch (e) {
+          const be: BusinessError = e as BusinessError;
+          console.error('[player] play 失败：' + (be.message ?? '') + ' code=' + String(be.code ?? '?'));
+          this.lastErrorCode = String(be.code ?? '?');
+          this.handlePlayFailure(be.message ?? 'play error', this.lastErrorCode);
+          return;
+        }
+        // play() 可能耗时数百毫秒。这段时间里用户可能已经切歌、avPlayer 换成了新实例，
+        // 旧歌的 play() 才慢吞吞返回。下面这些副作用必须全部放进守卫内：
+        // 否则旧歌会把「最近播放」置顶、给服务器上报旧的 now-playing、
+        // 还会清零新歌刚攒的播放计数/收听秒数——表现为切歌后统计偶尔丢一次。
+        // play() 返回即认为进入播放态，不依赖 stateChange 事件是否送达（详见 play() 注释）
+        if (this.avPlayer === player) {
           // 播放次数不再在出声瞬间计：听满阈值（整曲一半与 30 秒取小者）才算一次，
           // 点进来划走的歌不进排行、不涨「统计曲目」。详见 countPlayIfNeeded。
           this._playCounted = false;
@@ -1228,15 +1466,6 @@ export class PlayerCore {
           Store.get().noteRecent(track);
           // 上报「正在播放」：服务器的「正在播放」列表与推荐权重都靠它
           this.scrobbleStart(track);
-        } catch (e) {
-          const be: BusinessError = e as BusinessError;
-          console.error('[player] play 失败：' + (be.message ?? '') + ' code=' + String(be.code ?? '?'));
-          this.lastErrorCode = String(be.code ?? '?');
-          this.handlePlayFailure(be.message ?? 'play error', this.lastErrorCode);
-          return;
-        }
-        // play() 返回即认为进入播放态，不依赖 stateChange 事件是否送达（详见 play() 注释）
-        if (this.avPlayer === player) {
           this.state = 'playing';
           this.loadingTrack = null;
           this.notifyState();
@@ -1353,6 +1582,69 @@ export class PlayerCore {
     }
   }
 
+  /**
+   * 绑定音频输出设备变化监听 —— 「摘下耳机自动暂停」的接入口。
+   *
+   * 用 AudioSessionManager.currentOutputDeviceChanged 而不是 AudioRoutingManager
+   * 的 deviceChange：后者是「设备连接状态」变化，插上/断开任何设备都会触发，
+   * 拿它当暂停依据会在插新耳机时也误停；前者是「当前音频流正在用的设备变了」，
+   * 且系统直接给出 recommendedAction（摘下耳机切回扬声器时 = STOP）。
+   *
+   * 全局只绑一次（AudioSessionManager 与播放器实例无关），解绑在 release()。
+   * 系统「建议 CONTINUE」只代表这次切换不必停，绝不能当作自动起播依据——
+   * 所以重新戴上耳机不自动恢复，尊重用户手动点播放。
+   */
+  private bindOutputDeviceWatch(): void {
+    if (this.outputWatchBound) {
+      return;
+    }
+    try {
+      const session: audio.AudioSessionManager = audio.getAudioManager().getSessionManager();
+      session.on('currentOutputDeviceChanged', (evt: audio.CurrentOutputDeviceChangedEvent) => {
+        // 只认系统明确建议停止的变化（典型：蓝牙/有线耳机断开，切回扬声器）
+        if (evt.recommendedAction !== audio.OutputDeviceChangeRecommendedAction.DEVICE_CHANGE_RECOMMEND_TO_STOP) {
+          return;
+        }
+        // 没在播就不动：避免用户已暂停时插拔设备弹出提示，也与打断处理保持一致
+        if (!this.isPlaying) {
+          return;
+        }
+        // 去抖：一次断开常连发多个 STOP 事件，800ms 内只处理一次
+        const now: number = Date.now();
+        if (now - this.lastDeviceStopAt < 800) {
+          return;
+        }
+        this.lastDeviceStopAt = now;
+        this.pauseForDeviceChange();
+      });
+      this.outputWatchBound = true;
+    } catch (e) {
+      // 老设备或没有音频子系统时注册会失败，不影响播放本身
+      console.warn('[player] 注册输出设备监听失败（忽略）');
+    }
+  }
+
+  /**
+   * 因输出设备切换（摘下耳机）而被动暂停。
+   * 不复用 pause()：pause() 会把 pauseReason 清空并当作「用户主动暂停」处理，
+   * 这里要保留一句提示，告诉用户是耳机断开导致的，而不是 App 自己停了。
+   */
+  private pauseForDeviceChange(): void {
+    const player: media.AVPlayer | null = this.avPlayer;
+    if (player === null || !this.isPlaying) {
+      return;
+    }
+    this.pauseReason = '耳机已断开，已暂停播放';
+    this.stopPosTimer();
+    this.state = 'paused';
+    this._posSampledAt = 0;
+    player.pause().catch(() => {
+    });
+    this.notifyState();
+    this.notifyProgress();
+    this.persistQueue();
+  }
+
   private handleInterrupt(evt: audio.InterruptEvent, player: media.AVPlayer): void {
     const began: boolean = evt.eventType === audio.InterruptType.INTERRUPT_TYPE_BEGIN;
     const forced: boolean = evt.forceType === audio.InterruptForceType.INTERRUPT_FORCE;
@@ -1446,18 +1738,34 @@ export class PlayerCore {
   }
 
   /**
-   * 设置播放缓冲策略。
+   * 设置播放缓冲策略（按音源自适应）。
    *
-   * 原来是 8 秒——当时为了「网速一抖不断音」，代价是起播要先把 8 秒音频拿到本地：
-   * 24bit/48k 的 FLAC 约 230KB/s，8 秒就是近 2MB，家庭宽带上也要一秒多才凑齐，
-   * 这段时间播放器一直停在 prepared，用户看到的就是「点了不响」。
-   * 收到 2 秒：起播需要的数据降到四分之一，而 2 秒的余量已经能吸收绝大多数抖动
-   * （真断网时靠的是缓存重试与错误提示，不是这 8 秒）。
+   * 曾经统一是 8 秒——起播要先把整段缓冲拿到本地才能出声，用户看到的就是
+   * 「点了不响」；后来一刀切砍到 2 秒，起播是快了，但代价是缓冲太薄：
+   * 网速稍有抖动就见底，播放中声音周期性地「卡一下」，无损/Hi-Res 码率
+   * 是 mp3 的好几倍，见底更频繁。这正是「播放断续」的主要来源。
+   *
+   * 现在按音源分档：
+   *   · 普通流（mp3 320 及以下）：3 秒。起播仍明显快于当年的 8 秒，
+   *     3 秒余量也足以吸收常规抖动；
+   *   · 无损 / Hi-Res（flac、alac、wav、DSD，或采样率/位深/码率超标）与
+   *     服务器实时转码流：6 秒。码率高、或转码是边转边送的，供给本身不稳，
+   *     缓冲必须更深才不会断。
+   * 本地文件（WebDAV 缓存）没有网络环节，直接跳过。
    * 只允许在 initialized 状态调用，失败不影响正常播放。
    */
-  private async applyBufferStrategy(player: media.AVPlayer): Promise<void> {
+  private async applyBufferStrategy(player: media.AVPlayer, source: string, track: Track): Promise<void> {
+    if (source.indexOf('http') !== 0) {
+      return;
+    }
+    const suffix: string = (track.suffix ?? '').toLowerCase();
+    const hires: boolean = (track.samplingRate ?? 0) > 48000 ||
+      (track.bitDepth ?? 0) > 16 || (track.bitRate ?? 0) > 320 ||
+      suffix === 'flac' || suffix === 'alac' || suffix === 'wav' ||
+      suffix === 'dsf' || suffix === 'dff' || suffix === 'aiff';
+    const sec: number = (hires || this.forceTranscode) ? 6 : 3;
     try {
-      const strategy: media.PlaybackStrategy = { preferredBufferDuration: 2 };
+      const strategy: media.PlaybackStrategy = { preferredBufferDuration: sec };
       await player.setPlaybackStrategy(strategy);
     } catch (e) {
       console.warn('[player] 设置缓冲策略失败（忽略）');
@@ -1524,11 +1832,69 @@ export class PlayerCore {
         }
         this.notifyProgress();
         this.syncLyric();
+        // ---------------- 播放冻结看门狗 ----------------
+        // currentTime 就是播放时钟：状态是 playing 而它连续 8 秒不动，
+        // 就是真没在出声——网络流缓冲耗尽、连接半死时 AVPlayer 不报错也不发事件，
+        // 表现正是「偶尔卡在某一首歌」。自救两级：seek 重拉数据流，最多两次；
+        // 仍卡死就自动跳下一首，不让整场聆听停在这一首。
+        if (this.stallBusy) {
+          // 自救还在执行中，别叠加。但 seek/play 在半死连接上可能永不返回，
+          // 挂超过 5 秒就强制解锁，否则看门狗从此失灵、卡死照旧。
+          if (now - this.stallBusyAt > 5000) {
+            this.stallBusy = false;
+          }
+        } else if (pos !== this.stallPos) {
+          // 进度还在走：正常，刷新冻结计时
+          this.stallPos = pos;
+          this.stallSinceMs = now;
+        } else if (now - this.stallSinceMs > 8000) {
+          if (this.stallKicks >= 2) {
+            this.stallPos = -1;
+            this.stallSinceMs = 0;
+            this.stallKicks = 0;
+            toast('当前歌曲播放停滞，已自动跳到下一首');
+            this.next().catch(() => {
+            });
+          } else {
+            this.stallKicks += 1;
+            this.stallSinceMs = now;
+            this.stallKick().catch(() => {
+            });
+          }
+        }
       } else {
         this.lastTickAt = 0;
         this._posSampledAt = 0;
+        // 非播放态：冻结跟踪复位（暂停是用户行为，不算卡死）
+        this.stallPos = -1;
+        this.stallSinceMs = 0;
       }
     }, 200);
+  }
+
+  /**
+   * 冻结自救：往回微退 0.8 秒再续播。
+   * 往回退是关键——seek 到同一位置可能被底层当作 no-op，拉不动数据流；
+   * 退一点点会强制重新取流，这是网络流卡死时最有效的「踹一脚」。
+   */
+  private async stallKick(): Promise<void> {
+    const p: media.AVPlayer | null = this.avPlayer;
+    if (p === null) {
+      return;
+    }
+    this.stallBusy = true;
+    this.stallBusyAt = Date.now();
+    try {
+      const resume: number = Math.max(0, this._position - 800);
+      await p.seek(resume);
+      if (this.avPlayer === p && this.state === 'playing') {
+        await p.play();
+      }
+    } catch (e) {
+      // 自救失败不打断节奏：下次 tick 若仍冻结会再试或跳下一首
+    } finally {
+      this.stallBusy = false;
+    }
   }
 
   // ---------------- 播放上报（scrobble） ----------------
@@ -1772,7 +2138,12 @@ export class PlayerCore {
       // 之前这里写 pos + 250 来「补偿平均滞后」，但那是在猜——
       // 每次 tick 的实际滞后在 0~500ms 之间随机，补固定值只会让
       // 一部分歌看起来刚好、另一部分偏。外推是按实际经过时间算的。
-      const at: number = this.livePosition;
+      // 歌词偏移必须和播放页 updateCurLine 用同一套：偏移存的是秒、时间轴是毫秒，
+      // 正偏移=歌词提前=拿更靠后的位置去匹配。之前这里没读偏移，
+      // 用户调完轴后播放页对了、迷你条和锁屏歌词却还停在旧行。
+      const curTrack: Track | null = this.currentTrack;
+      const offset: number = curTrack === null ? 0 : Store.get().lyricOffsetOf(curTrack.id);
+      const at: number = this.livePosition + offset * 1000;
       // 二分查找 + 向上找最近的非空行。
       // 与播放页 updateCurLine 用同一套规则，避免两处显示不一致
       // （迷你条显示 A 句、播放页高亮 B 句）。
@@ -1804,7 +2175,11 @@ export class PlayerCore {
     if (line !== this.curLyricLine) {
       this.curLyricLine = line;
       AppStorage.setOrCreate('miniLyric', line);
-      if (this.media !== null) {
+      // 整份 LRC 已经随 metadata 交给系统（锁屏/播控/桌面歌词自己按时间轴逐行滚），
+      // 应用侧不再逐行 setAVMetadata：那会让系统每 1.2 秒重建整张媒体卡片
+      // （含封面解码），是「播放中声音偶发卡顿」的来源之一。
+      // 只在没交过整份 LRC 的老系统上才保留逐行推送兜底。
+      if (this.media !== null && this.lrcText.length === 0) {
         this.media.updateLyric(line);
       }
       // 桌面卡片同步当前歌词行（FormSync 内部节流，1 秒最多一次）
@@ -2001,11 +2376,39 @@ export class PlayerCore {
     AppStorage.setOrCreate('playerPauseReason', this.pauseReason);
     const t: Track | null = this.currentTrack;
     if (t !== null) {
-      AppStorage.setOrCreate('playerTitle', t.title);
-      AppStorage.setOrCreate('playerArtist', t.artist);
-      AppStorage.setOrCreate('playerPosition', this._position);
-      AppStorage.setOrCreate('playerDuration', this._duration);
-      AppStorage.setOrCreate('playerCoverUrl', Store.get().coverUrlFor(t, 600));
+      // 标题/歌手/封面在一首歌内永不变，而 notifyState 一首歌要调几十次。
+      // 所有可见歌曲行都 @StorageLink('playerTitle')，每次写都会逐行通知刷新。
+      // 只在真正切歌（曲目 id 变化）时写一次，其余调用直接跳过。
+      if (this.storageTrackId !== t.id) {
+        this.storageTrackId = t.id;
+        AppStorage.setOrCreate('playerTitle', t.title);
+        AppStorage.setOrCreate('playerArtist', t.artist);
+        const cover600: string = Store.get().coverUrlFor(t, 600);
+        AppStorage.setOrCreate('playerCoverUrl', cover600);
+        // 切歌首值写一次；后续进度/时长完全交给 notifyProgress 的 900ms 节流。
+        // 不能在这里按 _lastPushedPos 门控持续写——那会把 notifyProgress 的
+        // 节流基准拉近，反而让 mini 条进度更新变慢。
+        AppStorage.setOrCreate('playerPosition', this._position);
+        AppStorage.setOrCreate('playerDuration', this._duration);
+      }
+      // 封面主色：切歌（URL 变化）才取一次色，写全局 key 供主页横幅/导航/迷你条统一染色。
+      // 用 64px 小图，只算一个颜色；异步竞态只认最后一次发请求的那张。
+      const small: string = Store.get().coverUrlFor(t, 64);
+      if (small !== this.accentSrc) {
+        this.accentSrc = small;
+        const stamp: string = small;
+        pickCoverColor(small).then((c: string) => {
+          if (this.accentSrc === stamp) {
+            AppStorage.setOrCreate('coverAccent', c);
+          }
+        }).catch(() => {
+          // 与 then 分支同样要认最后一次发请求的封面：
+          // 旧封面取色失败时不能把默认色写到已经切好的新歌主色上。
+          if (this.accentSrc === stamp) {
+            AppStorage.setOrCreate('coverAccent', DEFAULT_ACCENT);
+          }
+        });
+      }
     }
     // 同步系统媒体卡片；开始播放即申请长时任务，保证后台不被冻结
     if (this.media !== null) {
@@ -2069,6 +2472,11 @@ export class PlayerCore {
 
   async release(): Promise<void> {
     this.stopPosTimer();
+    // 加载看门狗也要停：释放后回调若再触发，会把已释放的播放器标成失败态
+    if (this.loadWatchdog >= 0) {
+      clearTimeout(this.loadWatchdog);
+      this.loadWatchdog = -1;
+    }
     await this.resetPlayer();
     this.queue = [];
     this.index = -1;
@@ -2078,6 +2486,15 @@ export class PlayerCore {
     if (this.media !== null) {
       await this.media.destroy();
       this.media = null;
+    }
+    // 解绑全局输出设备监听，避免应用退出后残留回调
+    if (this.outputWatchBound) {
+      try {
+        const session: audio.AudioSessionManager = audio.getAudioManager().getSessionManager();
+        session.off('currentOutputDeviceChanged');
+      } catch (e) {
+      }
+      this.outputWatchBound = false;
     }
   }
 }

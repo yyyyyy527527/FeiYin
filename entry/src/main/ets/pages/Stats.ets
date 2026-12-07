@@ -3,6 +3,11 @@ import { APP_FONT, APP_FONT_BOLD } from '../utils/Fonts';
 import { Store } from '../store/Store';
 import { TrackStat } from '../model/Models';
 import { Router } from '../utils/Router';
+import { Motion } from '../utils/Motion';
+import { tone } from '../utils/CoverColor';
+
+/** 屏幕左右边缘留给系统返回手势的宽度，跟主页保持一致 */
+const EDGE_BACK_W: number = 32;
 
 /**
  * 听歌统计（二级页）。
@@ -29,7 +34,7 @@ const ALAC_C: string = '#1E9E6B';
 const AAC_C: string = '#E5B03C';
 const OTHER_C: string = '#9A9AA4';
 
-const SEGS: string[] = ['今日', '日历', '统计', '徽章', '报告'];
+const SEGS: string[] = ['今日', '日历', '统计', '徽章', '回响'];
 const SUBS: string[] = ['总览', '时间', '口味', '音质', '资料库'];
 const PERIODS: string[] = ['周', '月', '年', '全部'];
 
@@ -89,13 +94,44 @@ struct Stats {
    * 这样「边听边看统计」时数字会自己跳，不用退出页面再进。
    */
   @StorageProp('statsVer') private statsVer: number = 0;
-  @StorageLink('playerTitle') private playingTitle: string = '';
-  @StorageLink('playerArtist') private playingArtist: string = '';
-  @StorageLink('playerCoverUrl') private playingCover: string = '';
-  @StorageLink('playerPlaying') private playing: boolean = false;
 
-  /** 0 今日 / 1 日历 / 2 统计 / 3 徽章 / 4 报告 */
-  @State private mode: number = 2;
+  /** 封面主色：顶部氛围光跟着当前歌走，取不到时回落品牌红（2.6.35） */
+  @StorageProp('coverAccent') private coverAccent: string = '#FF6470';
+
+  /**
+   * 入场进度（2.6.35）：进页时由计时器把 0→1 推 650ms（原始线性值），
+   * 数字滚动、趋势柱生长、卡片淡入都从它派生。切分段不重放，
+   * 只有进页（onPageShow）时跑一轮；计时器驱动而不是 animateTo，
+   * 因为文本内容不参与属性动画，滚动必须逐帧改文本。
+   */
+  @State private enterP: number = 1;
+  private enterTimer: number = -1;
+  private enterBaseMs: number = 0;
+
+  /** 0 今日 / 1 日历 / 2 统计 / 3 徽章 / 4 报告。进页面默认「今日」 */
+  @State private mode: number = 0;
+
+  /**
+   * 一级分段跟手翻页：和主页同一套机制。
+   * 平时树上只有当前一屏；只有横滑那一刻才临时挂上当前屏与相邻屏，
+   * 两屏随手指一起平移，松手带初速吸附。这样既跟手，又不牺牲返回转场的流畅。
+   */
+  @State private swipeX: number = 0;
+  @State private swiping: boolean = false;
+  private swipeFrom: number = 0;
+  private swipeTo: number = 0;
+  private swipeDir: number = 0;
+  /**
+   * 松手后锁定的目标段（决定顶部标签高亮）。-1 表示未锁定、跟随手指实时判定。
+   * 关键：mode（决定内容）原本在弹簧 onFinish 才切，但 interpolatingSpring 的
+   * onFinish 在过冲/被打断时经常不触发 → 内容切不过去、标签来回跳。
+   * 现在松手判定通过的瞬间就把 mode 和 segTarget 一起定死，动画只负责把画面滑到位。
+   */
+  @State private segTarget: number = -1;
+  /** 手势/吸附代次号：打断或快速连滑时只认最后一次 */
+  private swipeSeq: number = 0;
+  private pageAlive: boolean = false;
+
   /** 统计分段下的视角：0 总览 / 1 时间 / 2 口味 / 3 音质 / 4 资料库 */
   @State private sub: number = 0;
   /** 周期：0 周 / 1 月 / 2 年 / 3 全部 */
@@ -121,6 +157,8 @@ struct Stats {
   private _cQuality: QualityPart[] = [];
   private _cSpec: SpecCell[] = [];
   private _cArtists: RankRow[] = [];
+  /** 回响页：本月单曲播放排行 TOP5（按 plays 排序，占比按本月总播放次数） */
+  private _cReportTracks: RankRow[] = [];
   private _cWeekday: number[] = [];
   private _cBadges: BadgeCell[] = [];
   private _cCal: CalCell[][] = [];
@@ -136,11 +174,89 @@ struct Stats {
   private _cMaxDay: number = 0;
 
   aboutToAppear(): void {
+    this.pageAlive = true;
     const now: Date = new Date();
     this.anchor = now.getTime();
     this.selDay = Store.dayKey(now);
     // 进页面前把攒着的统计落一次盘，保证本页看到的是最新数字
     Store.get().flushStats();
+  }
+
+  aboutToDisappear(): void {
+    this.pageAlive = false;
+    this.swipeSeq += 1;
+    this.stopEnter();
+  }
+
+  /**
+   * onPageShow/Hide：页面被覆盖再返回、切后台再回来时的生命周期。
+   * 之前只维护 aboutToAppear/Disappear，页面 hide 期间吸附动画的
+   * onFinish/兜底回调一旦被 pageAlive 判定拦下，swiping/segTarget 等
+   * 跟手态就会残留到返回之后——标题卡在旧段、内容却是当前段，
+   * 「跳进页面就标题和界面对不上」正是这样来的。
+   * 返回显示时强制作废残留跟手态，保证标题与内容从干净状态起步。
+   */
+  onPageShow(): void {
+    this.pageAlive = true;
+    this.swipeSeq += 1;
+    this.swiping = false;
+    this.swipeX = 0;
+    this.segTarget = -1;
+    this.startEnter();
+  }
+
+  onPageHide(): void {
+    this.pageAlive = false;
+    this.swipeSeq += 1;
+    this.stopEnter();
+  }
+
+  // ---------------- 入场动效（2.6.35） ----------------
+
+  /** 进页时跑一轮：650ms 内把 enterP 从 0 推到 1，逐帧 16ms */
+  private startEnter(): void {
+    this.stopEnter();
+    this.enterP = 0;
+    this.enterBaseMs = Date.now();
+    this.enterTimer = setInterval(() => {
+      const p: number = Math.min(1, (Date.now() - this.enterBaseMs) / 650);
+      this.enterP = p;
+      if (p >= 1) {
+        this.stopEnter();
+      }
+    }, 16);
+  }
+
+  private stopEnter(): void {
+    if (this.enterTimer !== -1) {
+      clearInterval(this.enterTimer);
+      this.enterTimer = -1;
+    }
+  }
+
+  /** 卡片错峰进度：全局进度换算成这张卡自己的 0→1（时长 480ms、ease-out） */
+  private easeAt(delay: number): number {
+    const raw: number = (this.enterP * 650 - delay) / 480;
+    const c: number = raw <= 0 ? 0 : (raw >= 1 ? 1 : raw);
+    return 1 - Math.pow(1 - c, 3);
+  }
+
+  /** 数字滚动：value 是纯数字（可带小数）时按进度比例显示，否则原样返回 */
+  private rollNum(value: string, k: number): string {
+    if (k >= 1 || !/^\d+(\.\d+)?$/.test(value)) {
+      return value;
+    }
+    const v: number = parseFloat(value) * k;
+    return value.indexOf('.') >= 0 ? v.toFixed(1) : Math.round(v).toString();
+  }
+
+  /** 氛围光颜色：主色提亮到「发光体」区间、透明度压到只做氛围 */
+  private glowColor(): string {
+    const a: string = this.coverAccent;
+    if (a.length < 7 || a.charAt(0) !== '#') {
+      return 'rgba(0,0,0,0)';
+    }
+    return tone(a, 0.62, 0.18);
   }
 
   // 不再自定义 pageTransition：带位移/透明度的整页转场对这棵重树每帧全量合成，
@@ -171,6 +287,7 @@ struct Stats {
     this._cLoss = this.buildLoss(this._cAll);
     this._cHiRes = this.buildHiRes(this._cAll);
     this._cArtists = this.buildArtistRows(this._cAll);
+    this._cReportTracks = this.buildReportTracks();
     this._cWeekday = this.buildWeekday(this._cRangeKeys);
     this._cBadges = this.buildBadges();
     this._cCal = this.buildCalRows();
@@ -1060,6 +1177,20 @@ struct Stats {
 
   // ---------------- 报告视角 ----------------
 
+  /** 回响页翻上/下月：改锚点到目标月份的 1 号，缓存 key 里的 anchor 随之失效重算 */
+  private shiftReportMonth(dir: number): void {
+    const d: Date = new Date(this.anchor);
+    d.setDate(1);
+    d.setMonth(d.getMonth() + dir);
+    // 不允许翻到未来月份
+    const now: Date = new Date();
+    if (d.getFullYear() > now.getFullYear() ||
+        (d.getFullYear() === now.getFullYear() && d.getMonth() > now.getMonth())) {
+      return;
+    }
+    this.anchor = d.getTime();
+  }
+
   /** 报告固定看「锚点所在月」，不受统计页的周期选择影响 */
   private reportKeys(): string[] {
     const a: Date = new Date(this.anchor);
@@ -1081,6 +1212,35 @@ struct Stats {
       });
     }
     return out;
+  }
+
+  /** 回响页单曲排行：本月按播放次数取 TOP5，占比 = 该曲次数 / 本月总播放次数 */
+  private buildReportTracks(): RankRow[] {
+    const arr: TrackStat[] = this.reportStats();
+    let total: number = 0;
+    for (let i = 0; i < arr.length; i++) {
+      total += arr[i].plays;
+    }
+    const sorted: TrackStat[] = arr.slice();
+    sorted.sort((a: TrackStat, b: TrackStat) => b.plays - a.plays);
+    const out: RankRow[] = [];
+    const n: number = Math.min(5, sorted.length);
+    for (let i = 0; i < n; i++) {
+      const t: TrackStat = sorted[i];
+      const p: number = this.pct(t.plays, total);
+      out.push({
+        name: t.title,
+        sub: t.artist.length > 0 ? t.artist : '未知歌手',
+        value: t.plays + ' 次',
+        pct: p
+      });
+    }
+    return out;
+  }
+
+  private reportTracks(): RankRow[] {
+    this.ensure();
+    return this._cReportTracks;
   }
 
   private topTitle(): string {
@@ -1131,37 +1291,84 @@ struct Stats {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      // 氛围光（2.6.35）：当前歌曲封面主色从页面顶部渗入，只占上方约 1/3；
+      // 放在内容层之前，只做背景，不参与命中
+      Column()
+        .width('150%')
+        .height(280)
+        .radialGradient({
+          center: ['50%', '0%'],
+          radius: 260,
+          colors: [[this.glowColor(), 0], ['rgba(0,0,0,0)', 1]]
+        })
+        .position({ x: '-25%', y: -40 })
+        .hitTestBehavior(HitTestMode.None)
+
       Column() {
         this.header()
         this.segmentBar()
         Scroll(this.scroller) {
-          Column() {
-            this.contentPanel()
-            // 给底部悬浮的正在播放条留位
-            Column().height(118)
+          Stack() {
+            // 当前屏：平时就是 mode；跟手时是起手锁定的那一屏。
+            // 必须经 mainPanel()（if 链读 this.mode）而不能直接 panelOf(this.mode)，
+            // 否则 @Builder 按值传参不响应，内容会冻在首次渲染的那一屏。
+            Column() {
+              this.mainPanel()
+            }
+            .width('100%')
+            .translate({ x: this.panelSwipeX(this.swiping ? this.swipeFrom : this.mode) })
+
+            // 相邻屏：只在跟手那一刻临时挂上，松手即移除，避免平时多一棵重树
+            if (this.swiping) {
+              Column() {
+                this.panelOf(this.swipeTo)
+              }
+              .width('100%')
+              .translate({ x: this.panelSwipeX(this.swipeTo) })
+            }
           }
           .width('100%')
+          // 关键：平移出屏的那一屏必须裁掉，否则会在边缘露出半屏残影（拖影）。
+          // 主页跟手 Stack 也带了 clip，这里之前漏了。
+          .clip(true)
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
-        // 左右滑动切换一级分段。不用 Swiper：它会把五页内容全部挂进组件树，
-        // 返回转场时整棵树参与合成，正是返回卡顿的主因。
-        // 这里树上永远只有当前一页，滑动到位后带动画切换。
-        .gesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 24 })
-          .onActionEnd((e: GestureEvent) => {
-            const dx: number = e.offsetX;
-            if (dx < -56 && this.mode < 4) {
-              this.switchTo(this.mode + 1);
-            } else if (dx > 56 && this.mode > 0) {
-              this.switchTo(this.mode - 1);
-            }
-          }))
+        // 和主页一致的跟手横滑：起手锁定方向、两屏随手指平移、松手带初速吸附。
+        // distance 设 2 让起手几乎立即跟手；方向已限定 Horizontal，纵向滚动不受影响。
+        .gesture(
+          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 2 })
+            .onActionStart((e: GestureEvent) => {
+              this.beginSegSwipe();
+              this.updateSegSwipe(Number(e.offsetX));
+            })
+            .onActionUpdate((e: GestureEvent) => {
+              this.updateSegSwipe(Number(e.offsetX));
+            })
+            .onActionEnd((e: GestureEvent) => {
+              this.endSegSwipe(Number(e.velocityX));
+            })
+            .onActionCancel(() => {
+              this.cancelSegSwipe();
+            })
+        )
+        // 屏幕左右边缘留给系统返回手势，从边缘起手时不接管
+        .onGestureJudgeBegin((info: GestureInfo, event: BaseGestureEvent) => {
+          const list: FingerInfo[] = event.fingerList;
+          if (list.length === 0) {
+            return GestureJudgeResult.CONTINUE;
+          }
+          const x: number = Number(list[0].localX);
+          const w: number = Number(AppStorage.get<number>('winWidth') ?? 0);
+          if (x < EDGE_BACK_W || (w > 0 && x > w - EDGE_BACK_W)) {
+            return GestureJudgeResult.REJECT;
+          }
+          return GestureJudgeResult.CONTINUE;
+        })
       }
       .width('100%')
       .height('100%')
-
-      this.nowBar()
     }
     .width('100%')
     .height('100%')
@@ -1180,43 +1387,234 @@ struct Stats {
     if (next === this.mode || next < 0 || next > 4) {
       return;
     }
+    // 点击顶部分段栏切换：先作废进行中的跟手/吸附回调，再瞬时切屏
+    this.swipeSeq += 1;
+    this.swiping = false;
+    this.swipeX = 0;
+    this.segTarget = -1;
     this.mode = next;
     this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });
   }
 
-  /** 当前分段的内容，条件渲染——组件树里只有一页 */
+  /** 统计分段的内容：周期选择 + 子页签 + 五个子视图 */
   @Builder
-  contentPanel() {
-    if (this.mode === 0) {
+  statsPanel() {
+    Column() {
+      this.periodRow()
+      this.subTabs()
+      if (this.sub === 0) {
+        this.overviewPanel()
+      } else if (this.sub === 1) {
+        this.timePanel()
+      } else if (this.sub === 2) {
+        this.tastePanel()
+      } else if (this.sub === 3) {
+        this.qualityPanel()
+      } else {
+        this.libraryPanel()
+      }
+    }
+    .width('100%')
+  }
+
+  /** 某一屏的内容。参数化后跟手时可同时画当前屏与相邻屏 */
+  @Builder
+  panelOf(m: number) {
+    if (m === 0) {
       Column() { this.todayPanel() }
         .width('100%')
-    } else if (this.mode === 1) {
+    } else if (m === 1) {
       Column() { this.calendarPanel() }
         .width('100%')
-    } else if (this.mode === 2) {
-      Column() {
-        this.periodRow()
-        this.subTabs()
-        if (this.sub === 0) {
-          this.overviewPanel()
-        } else if (this.sub === 1) {
-          this.timePanel()
-        } else if (this.sub === 2) {
-          this.tastePanel()
-        } else if (this.sub === 3) {
-          this.qualityPanel()
-        } else {
-          this.libraryPanel()
-        }
-      }
-      .width('100%')
-    } else if (this.mode === 3) {
+    } else if (m === 2) {
+      this.statsPanel()
+    } else if (m === 3) {
       Column() { this.badgePanel() }
         .width('100%')
     } else {
       Column() { this.reportPanel() }
         .width('100%')
     }
+  }
+
+  /**
+   * 主内容屏——这里绝对不能写成 this.panelOf(this.mode)！
+   *
+   * ArkUI 状态管理 V1 的既定行为：@Builder 按值传参时，状态变量的变化
+   * 不会引起 @Builder 方法内的 UI 刷新。之前 build 里写的是
+   * this.panelOf(this.swiping ? this.swipeFrom : this.mode)，mode 怎么变
+   * panelOf 都不会重新执行 → 主内容屏冻在页面首次渲染的那一屏（统计）：
+   * 标题跟着 mode 正常切（属性绑定是响应式的），内容却永远是统计；
+   * 横滑时相邻屏（if 分支里按当前值新建）短暂盖在上面看着是对的，
+   * 松手相邻屏一撤，露出的还是冻结的统计屏——「徽章墙闪一下又弹回统计」。
+   *
+   * 改成对 this.swiping / this.mode 的 if-else 链：if 条件是组件状态，
+   * 变化会触发分支销毁重建，主内容屏和 mode 严格同帧切换。
+   * 分支内的 panelOf(常量) 按值传参无所谓——分支本身重建时才执行。
+   */
+  @Builder
+  mainPanel() {
+    if (this.swiping) {
+      this.panelOf(this.swipeFrom)
+    } else if (this.mode === 0) {
+      this.panelOf(0)
+    } else if (this.mode === 1) {
+      this.panelOf(1)
+    } else if (this.mode === 2) {
+      this.panelOf(2)
+    } else if (this.mode === 3) {
+      this.panelOf(3)
+    } else {
+      this.panelOf(4)
+    }
+  }
+
+  /** 跟手时某屏相对手指的横向位移：相邻屏预停在屏外，随手指一起推进来 */
+  private panelSwipeX(m: number): number {
+    if (!this.swiping) {
+      return 0;
+    }
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 0);
+    if (m === this.swipeFrom) {
+      return this.swipeX;
+    }
+    if (m === this.swipeTo) {
+      // swipeDir=1 下一屏在右侧(+w)，=-1 上一屏在左侧(-w)
+      return this.swipeDir * w + this.swipeX;
+    }
+    return 0;
+  }
+
+  /** 横滑起手：锁定代次号，等待第一次位移锁定方向 */
+  private beginSegSwipe(): void {
+    this.swipeSeq += 1;
+    this.swipeX = 0;
+    this.swiping = false;
+    // 新一轮手势：解锁上次的目标段，标签重新跟随手指实时判定
+    this.segTarget = -1;
+  }
+
+  /** 跟手更新：手指位移直接喂给两屏，越过阈值即锁定相邻屏 */
+  private updateSegSwipe(dx: number): void {
+    if (!this.swiping && Math.abs(dx) > 1) {
+      const next: number = dx < 0 ? this.mode + 1 : this.mode - 1;
+      if (next < 0 || next > 4) {
+        return;
+      }
+      this.swipeDir = dx < 0 ? 1 : -1;
+      this.swipeFrom = this.mode;
+      this.swipeTo = next;
+      this.swiping = true;
+    }
+    if (this.swiping) {
+      this.swipeX = dx;
+    }
+  }
+
+  /** 松手：过半屏或甩动够快则吸附切屏，否则弹回；都继承手指速度 */
+  private endSegSwipe(vx: number): void {
+    if (!this.swiping) {
+      return;
+    }
+    const w: number = Number(AppStorage.get<number>('winWidth') ?? 0);
+    const far: boolean = Math.abs(this.swipeX) > w * 0.42;
+    const fast: boolean = Math.abs(vx) > 800 && Math.abs(this.swipeX) > w * 0.12;
+    const seq: number = this.swipeSeq;
+    const to: number = this.swipeTo;
+    const dir: number = this.swipeDir;
+    const fromX: number = this.swipeX;
+    const ctx = this.getUIContext();
+    if (far || fast) {
+      // 【核心修复】松手判定通过的这一刻就把 mode 切到目标段——不再等弹簧 onFinish。
+      // interpolatingSpring 的 onFinish 在过冲/被打断时经常不触发，之前把 mode 切换
+      // 押在它上面，就会「看着滑过去了、实际没切」，下次起手又弹回旧段。
+      // mode 一变，build 里当前屏就按新 mode 渲染；此时 swipeX 仍在终点(-dir*w)，
+      // 相邻屏恰好在中央，画面无缝衔接，视觉上没有任何跳变。
+      this.mode = to;
+      this.segTarget = to;
+      // 相邻屏位置 = dir*w + swipeX，要让相邻屏落到中央(0)，swipeX 终点必须是 -dir*w
+      const target: number = -dir * w;
+      const span: number = target - fromX;
+      const vNorm: number = Math.abs(span) > 1 ? vx / span : 0;
+      const p: AnimateParam = Motion.modalSpring(vNorm);
+      p.onFinish = () => {
+        if (seq !== this.swipeSeq || !this.pageAlive) {
+          return;
+        }
+        // mode 已在上面切好，这里只收尾：撤掉跟手态、解锁标签目标。
+        this.swiping = false;
+        this.swipeX = 0;
+        this.segTarget = -1;
+        this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });
+      };
+      ctx.animateTo(p, () => {
+        this.swipeX = target;
+      });
+      // 兜底：弹簧 onFinish 万一不触发，也要在稍后撤掉跟手态，避免两屏一直挂着。
+      setTimeout(() => {
+        if (seq !== this.swipeSeq || !this.pageAlive) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+        this.segTarget = -1;
+      }, 500);
+    } else {
+      // 弹回原段：锁定标签回当前 mode，弹簧过冲时 segTarget 已定，标签不会再跳。
+      this.segTarget = this.mode;
+      const vNorm: number = Math.abs(fromX) > 1 ? vx / (0 - fromX) : 0;
+      const p: AnimateParam = Motion.modalSpring(vNorm);
+      p.onFinish = () => {
+        if (seq !== this.swipeSeq || !this.pageAlive) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+        this.segTarget = -1;
+      };
+      ctx.animateTo(p, () => {
+        this.swipeX = 0;
+      });
+      setTimeout(() => {
+        if (seq !== this.swipeSeq || !this.pageAlive) {
+          return;
+        }
+        this.swiping = false;
+        this.swipeX = 0;
+        this.segTarget = -1;
+      }, 500);
+    }
+  }
+
+  /** 手势被打断（如系统返回介入）：弹簧温和归位，避免瞬间跳变 */
+  private cancelSegSwipe(): void {
+    this.swipeSeq += 1;
+    if (!this.swiping) {
+      return;
+    }
+    const seq: number = this.swipeSeq;
+    const p: AnimateParam = Motion.modalSpring(0);
+    p.onFinish = () => {
+      if (seq !== this.swipeSeq || !this.pageAlive) {
+        return;
+      }
+      this.swiping = false;
+      this.swipeX = 0;
+      this.segTarget = -1;
+    };
+    this.getUIContext().animateTo(p, () => {
+      this.swipeX = 0;
+    });
+    // 兜底：弹簧 onFinish 被打断时经常不触发，系统返回后若不复位，
+    // 两屏会一直挂着、segTarget 锁死。500ms 后强制收尾。
+    setTimeout(() => {
+      if (seq !== this.swipeSeq || !this.pageAlive || !this.swiping) {
+        return;
+      }
+      this.swiping = false;
+      this.swipeX = 0;
+      this.segTarget = -1;
+    }, 500);
   }
 
   @Builder
@@ -1252,6 +1650,23 @@ struct Stats {
     .alignItems(VerticalAlign.Center)
   }
 
+  /**
+   * 顶部标签当前该高亮哪一段。
+   *
+   * 判定必须和 build 里主内容屏的选择完全一致：
+   *   主屏 = swiping ? panelOf(swipeFrom) : panelOf(mode)
+   *   标题 = swiping ? swipeFrom        : mode
+   * 因为吸附动画期间主内容屏仍是旧段（swipeFrom），新段只是相邻屏在滑入；
+   * 收尾（swiping 归 false）那一刻主屏才真正换成新段——标题必须等到
+   * 同一帧一起切，早于它（松手瞬间/位移过半就切）就会出现
+   * 「标题已经是新段、内容还是旧段」的错位窗口。
+   * 收尾由弹簧 onFinish + 500ms 兜底保证，通常几百毫秒内完成，
+   * 不存在早期把 mode 押在 onFinish 上那种近一秒的滞后。
+   */
+  private segHighlight(): number {
+    return this.swiping ? this.swipeFrom : this.mode;
+  }
+
   @Builder
   segmentBar() {
     Column() {
@@ -1259,13 +1674,13 @@ struct Stats {
         ForEach(SEGS, (label: string, idx: number) => {
           Text(label)
             .fontSize(12.5).fontFamily(APP_FONT)
-            .fontWeight(this.mode === idx ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.mode === idx ? this.ink() : this.subText())
+            .fontWeight(this.segHighlight() === idx ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.segHighlight() === idx ? this.ink() : this.subText())
             .textAlign(TextAlign.Center)
             .layoutWeight(1)
             .height(29)
             .borderRadius(9)
-            .backgroundColor(this.mode === idx ? this.cardBg() : Color.Transparent)
+            .backgroundColor(this.segHighlight() === idx ? this.cardBg() : Color.Transparent)
             .onClick(() => { this.switchTo(idx); })
         }, (label: string) => label)
       }
@@ -1357,12 +1772,12 @@ struct Stats {
         this.statCard('听歌时长', this.bigTime(this.sumSec(this.rangeKeys())).v,
           this.bigTime(this.sumSec(this.rangeKeys())).u,
           this.cmpText(this.sumSec(this.rangeKeys()), this.sumSec(this.prevKeys())),
-          this.spark(this.points()))
+          this.spark(this.points()), 0)
         Column().width(10)
         this.statCard('播放次数', String(this.playsForPeriod()), '',
           this.period === 3 ? '累计播放次数'
             : this.cmpText(this.sumPlays(this.rangeKeys()), this.sumPlays(this.prevKeys())),
-          this.spark(this.points()))
+          this.spark(this.points()), 60)
       }
       .width('100%')
       .alignItems(VerticalAlign.Top)
@@ -1372,12 +1787,12 @@ struct Stats {
       Row() {
         this.statCard('歌曲', String(this.songCount(this.rangeStats())), '首',
           this.artistCount(this.rangeStats()) + ' 位艺人',
-          this.spark(this.points()))
+          this.spark(this.points()), 120)
         Column().width(10)
         this.statCard('天数', String(this.activeDays(this.rangeKeys())), '天',
           this.period === 3 ? '累计有记录的天数'
             : this.cmpText(this.activeDays(this.rangeKeys()), this.activeDays(this.prevKeys())),
-          this.spark(this.points()))
+          this.spark(this.points()), 180)
       }
       .width('100%')
       .alignItems(VerticalAlign.Top)
@@ -1403,15 +1818,19 @@ struct Stats {
     return this.sumPlays(this.rangeKeys());
   }
 
+  /**
+   * 概览数字卡。delay 是入场错峰延迟（2.6.35）：进页时卡片依次淡入上移、
+   * 数字从 0 滚到实际值、迷你趋势柱逐根长出，全部从 enterP 派生。
+   */
   @Builder
-  statCard(label: string, value: string, unit: string, sub: string, series: number[]) {
+  statCard(label: string, value: string, unit: string, sub: string, series: number[], delay: number) {
     Column() {
       Text(label)
         .fontSize(11.5).fontFamily(APP_FONT).fontColor(this.subText())
         .maxLines(1)
 
       Row() {
-        Text(value)
+        Text(this.rollNum(value, this.easeAt(delay)))
           .fontSize(25).fontFamily(APP_FONT_BOLD).fontWeight(FontWeight.Bold)
           .fontColor(this.ink())
           .maxLines(1)
@@ -1421,7 +1840,7 @@ struct Stats {
             .margin({ left: 2, bottom: 3 })
         }
         Row().layoutWeight(1)
-        this.sparkBars(series)
+        this.sparkBars(series, delay)
       }
       .width('100%')
       .alignItems(VerticalAlign.Bottom)
@@ -1437,16 +1856,18 @@ struct Stats {
     .backgroundColor(this.cardBg())
     .borderRadius(16)
     .alignItems(HorizontalAlign.Start)
+    .opacity(this.easeAt(delay))
+    .translate({ y: (1 - this.easeAt(delay)) * 12 })
   }
 
-  /** 卡片里的迷你趋势：7 根细柱，末位用品牌色做「当前」落点 */
+  /** 卡片里的迷你趋势：7 根细柱，末位用品牌色做「当前」落点；入场时逐根长出 */
   @Builder
-  sparkBars(series: number[]) {
+  sparkBars(series: number[], delay: number) {
     Row() {
       ForEach(series, (v: number, idx: number) => {
         Column()
           .width(2.6)
-          .height(this.sparkH(v, series))
+          .height(this.sparkH(v, series) * this.easeAt(delay + idx * 40))
           .borderRadius(1.3)
           .backgroundColor(idx === series.length - 1 ? this.accent() : this.barIdle())
           .margin({ left: 1.6 })
@@ -2147,7 +2568,7 @@ struct Stats {
         Text('今天')
           .fontSize(11.5).fontFamily(APP_FONT).fontColor(this.subText())
         Row() {
-          Text(this.bigTime(Store.get().listenSecondsOn(this.todayKey())).v)
+          Text(this.rollNum(this.bigTime(Store.get().listenSecondsOn(this.todayKey())).v, this.easeAt(0)))
             .fontSize(40).fontFamily(APP_FONT_BOLD).fontWeight(FontWeight.Bold)
             .fontColor(this.ink())
           Text(this.bigTime(Store.get().listenSecondsOn(this.todayKey())).u)
@@ -2165,11 +2586,14 @@ struct Stats {
         .width('100%')
         .margin({ top: 16 })
       }
-      .width('100%')
-      .padding(18)
-      .backgroundColor(this.cardBg())
-      .borderRadius(16)
-      .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding(18)
+        .backgroundColor(this.cardBg())
+        .borderRadius(16)
+        .alignItems(HorizontalAlign.Start)
+        // 入场：淡入上移（2.6.35）
+        .opacity(this.easeAt(0))
+        .translate({ y: (1 - this.easeAt(0)) * 12 })
 
       Column().height(10)
 
@@ -2185,11 +2609,12 @@ struct Stats {
         .width('100%')
 
         Row() {
-          ForEach(this.weekPoints(), (p: DayPoint) => {
+          ForEach(this.weekPoints(), (p: DayPoint, idx: number) => {
             Column() {
               Column()
                 .width('56%')
-                .height(this.weekBarH(p.sec))
+                // 入场：柱子逐根从底部长出（2.6.35）
+                .height(this.weekBarH(p.sec) * this.easeAt(120 + idx * 40))
                 .borderRadius(3)
                 .backgroundColor(p.key === this.todayKey() ? this.accent() : this.barIdle())
               Text(p.label)
@@ -2201,7 +2626,7 @@ struct Stats {
             .height(92)
             .justifyContent(FlexAlign.End)
             .alignItems(HorizontalAlign.Center)
-          }, (p: DayPoint) => p.key)
+          }, (p: DayPoint, idx: number) => p.key + '_' + idx.toString())
         }
         .width('100%')
         .height(112)
@@ -2213,6 +2638,8 @@ struct Stats {
       .backgroundColor(this.cardBg())
       .borderRadius(16)
       .alignItems(HorizontalAlign.Start)
+      .opacity(this.easeAt(120))
+      .translate({ y: (1 - this.easeAt(120)) * 12 })
 
       Column().height(10)
 
@@ -2262,6 +2689,8 @@ struct Stats {
       .backgroundColor(this.cardBg())
       .borderRadius(16)
       .alignItems(HorizontalAlign.Start)
+      .opacity(this.easeAt(240))
+      .translate({ y: (1 - this.easeAt(240)) * 12 })
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 12 })
@@ -2505,8 +2934,24 @@ struct Stats {
   reportPanel() {
     Column() {
       Column() {
-        Text(new Date(this.anchor).getFullYear() + ' 年 ' + (new Date(this.anchor).getMonth() + 1) + ' 月')
-          .fontSize(11).fontFamily(APP_FONT).fontColor(this.subText())
+        Row() {
+          Text('‹')
+            .fontSize(22).fontFamily(APP_FONT).fontColor(this.subText())
+            .width(30).height(24).textAlign(TextAlign.Center)
+            .onClick(() => { this.shiftReportMonth(-1); })
+
+          Text(new Date(this.anchor).getFullYear() + ' 年 ' + (new Date(this.anchor).getMonth() + 1) + ' 月')
+            .fontSize(11).fontFamily(APP_FONT).fontColor(this.subText())
+            .layoutWeight(1).textAlign(TextAlign.Center)
+
+          Text('›')
+            .fontSize(22).fontFamily(APP_FONT).fontColor(this.subText())
+            .width(30).height(24).textAlign(TextAlign.Center)
+            .onClick(() => { this.shiftReportMonth(1); })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
         Text('这个月，你听了\n' + this.bigTime(this.sumSec(this.reportKeys())).v + ' ' +
           this.bigTime(this.sumSec(this.reportKeys())).u)
           .fontSize(22).fontFamily(APP_FONT).fontWeight(FontWeight.Bold)
@@ -2524,6 +2969,76 @@ struct Stats {
       }
       .width('100%')
       .padding(18)
+      .backgroundColor(this.cardBg())
+      .borderRadius(16)
+      .alignItems(HorizontalAlign.Start)
+
+      Column().height(10)
+
+      // 回响核心：这个月最常听的单曲 TOP5，带次数与占比条
+      Column() {
+        Text('最常听的单曲')
+          .fontSize(14).fontFamily(APP_FONT).fontWeight(FontWeight.Bold)
+          .fontColor(this.ink())
+          .margin({ bottom: 4 })
+
+        if (this.reportTracks().length === 0) {
+          Text('这个月还没有听歌记录')
+            .fontSize(12).fontFamily(APP_FONT).fontColor(this.faintText())
+            .padding({ top: 18, bottom: 18 })
+        } else {
+          ForEach(this.reportTracks(), (r: RankRow, idx: number) => {
+            Column() {
+              Row() {
+                Text(String(idx + 1))
+                  .fontSize(13).fontFamily(APP_FONT).fontWeight(FontWeight.Bold)
+                  .fontColor(idx < 3 ? this.accent() : this.faintText())
+                  .width(20)
+
+                Column() {
+                  Text(r.name)
+                    .fontSize(12.5).fontFamily(APP_FONT).fontWeight(FontWeight.Medium)
+                    .fontColor(this.ink())
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (r.sub.length > 0) {
+                    Text(r.sub)
+                      .fontSize(10).fontFamily(APP_FONT).fontColor(this.faintText())
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .margin({ top: 1 })
+                  }
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                .margin({ left: 4 })
+
+                Text(r.value + ' · ' + r.pct + '%')
+                  .fontSize(11).fontFamily(APP_FONT).fontWeight(FontWeight.Medium)
+                  .fontColor(this.subText())
+                  .margin({ left: 8 })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              // 占比条
+              Row() {
+                Row()
+                  .width(this.pctWidth(r.pct))
+                  .height(4)
+                  .borderRadius(2)
+                  .backgroundColor(idx < 3 ? this.accent() : this.accentSoft())
+              }
+              .width('100%').height(4)
+              .borderRadius(2)
+              .backgroundColor(this.trackBg())
+              .margin({ top: 7, left: 24 })
+            }
+            .width('100%')
+            .padding({ top: 9, bottom: 3 })
+          }, (r: RankRow) => r.name)
+        }
+      }
+      .width('100%')
+      .padding(16)
       .backgroundColor(this.cardBg())
       .borderRadius(16)
       .alignItems(HorizontalAlign.Start)
@@ -2580,59 +3095,5 @@ struct Stats {
     .width('100%')
     .padding({ top: 12, bottom: 2 })
     .alignItems(VerticalAlign.Center)
-  }
-
-  // ---------------- 底部正在播放 ----------------
-
-  @Builder
-  nowBar() {
-    if (this.playingTitle.length > 0) {
-      Column() {
-        Row() {
-          if (this.playingCover.length > 0) {
-            Image(this.playingCover)
-              .width(38).height(38).borderRadius(9)
-              .objectFit(ImageFit.Cover)
-          } else {
-            Stack({ alignContent: Alignment.Center }) {
-              Column().width(38).height(38).borderRadius(9).backgroundColor(this.trackBg())
-              Image(this.isDark ? $r('app.media.ic_note') : $r('app.media.ic_note_d')).width(18).height(18)
-            }
-          }
-          Column() {
-            Text(this.playingTitle)
-              .fontSize(12.5).fontFamily(APP_FONT).fontWeight(FontWeight.Medium)
-              .fontColor(this.ink())
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.playingArtist.length > 0 ? this.playingArtist : '正在播放')
-              .fontSize(9.5).fontFamily(APP_FONT).fontColor(this.faintText())
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .margin({ top: 2 })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          .margin({ left: 10 })
-
-          Image(this.isDark
-            ? (this.playing ? $r('app.media.ic_pause') : $r('app.media.ic_play'))
-            : (this.playing ? $r('app.media.ic_pause_d') : $r('app.media.ic_play_d')))
-            .width(22).height(22)
-            .margin({ right: 16 })
-            .onClick(() => { Store.get().player().togglePlayPause(); })
-          Image(this.isDark ? $r('app.media.ic_next') : $r('app.media.ic_next_d'))
-            .width(22).height(22)
-            .onClick(() => { Store.get().player().next(); })
-        }
-        .width('100%')
-        .height(56)
-        .padding({ left: 10, right: 14 })
-        .backgroundColor(this.isDark ? '#24252C' : '#FFFFFF')
-        .borderRadius(16)
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => { Router.push('pages/NowPlaying'); })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, bottom: bottomInset() + 10 })
-    }
   }
 }

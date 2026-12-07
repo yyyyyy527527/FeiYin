@@ -100,6 +100,10 @@ export default class EntryAbility extends UIAbility {
     const rect = win.getWindowProperties().windowRect;
     AppStorage.setOrCreate('winHeight', px2vp(rect.height));
     AppStorage.setOrCreate('winWidth', px2vp(rect.width));
+    // 封面主色初值：还没取过封面前，导航/进度/横幅先用品牌红，避免读到空串
+    if (AppStorage.get<string>('coverAccent') === undefined) {
+      AppStorage.setOrCreate('coverAccent', '#FF6470');
+    }
 
     win.on('windowSizeChange', (size) => {
       const a = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
