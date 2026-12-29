@@ -1545,12 +1545,41 @@ export class Store {
     return out;
   }
 
-  loadSongsCache(): Track[] {
-    return this.readTrackCache(KEY_SONGS_CACHE);
+  // 曲库序列化后可达 MB 级，单独存文件，避免拖慢 preferences 每次 flush。
+  private trackCachePath(base: string): string {
+    const scope: string = this.cacheScope();
+    if (scope.length === 0 || !this.isSubsonic) {
+      return '';
+    }
+    return this._cacheDir + '/' + base + '_' + scope + '.json';
+  }
+
+  async loadSongsCache(): Promise<Track[]> {
+    const path: string = this.trackCachePath(KEY_SONGS_CACHE);
+    if (path.length === 0) {
+      return [];
+    }
+    try {
+      const raw: string = await fs.readText(path);
+      if (path !== this.trackCachePath(KEY_SONGS_CACHE)) {
+        return [];
+      }
+      return this.parseTrackCache(raw);
+    } catch (e) {
+      return [];
+    }
   }
 
   loadStarredCache(): Track[] {
-    return this.readTrackCache(KEY_STARRED_CACHE);
+    const path: string = this.trackCachePath(KEY_STARRED_CACHE);
+    try {
+      if (path.length === 0 || !fs.accessSync(path)) {
+        return [];
+      }
+      return this.parseTrackCache(fs.readTextSync(path));
+    } catch (e) {
+      return [];
+    }
   }
 
   saveSongsCache(tracks: Track[]): void {
@@ -1580,19 +1609,8 @@ export class Store {
     }
   }
 
-  private readTrackCache(base: string): Track[] {
-    const scope: string = this.cacheScope();
-    if (scope.length === 0 || !this.isSubsonic) {
-      return [];
-    }
-    // 落盘用文件而不是 preferences：几千上万首序列化后是 MB 级，
-    // preferences 是整值读写，塞进去会把每次 flush 都拖慢
+  private parseTrackCache(raw: string): Track[] {
     try {
-      const path: string = this._cacheDir + '/' + base + '_' + scope + '.json';
-      if (!fs.accessSync(path)) {
-        return [];
-      }
-      const raw: string = fs.readTextSync(path);
       if (raw.length === 0) {
         return [];
       }

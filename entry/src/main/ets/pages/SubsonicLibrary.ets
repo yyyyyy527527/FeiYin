@@ -536,10 +536,13 @@ struct SubsonicLibrary {
     // 数量对不上（服务器加了/删了歌）或拉不到总数，才走正常网络重建。
     // 右上角手动刷新不受此影响：列表非空时缓存分支不会命中。
     if (reset && this.songs.count() === 0 && this.songsRaw.length === 0) {
-      const cache: Track[] = Store.get().loadSongsCache();
+      // 读缓存和对账期间都要挡住分页加载。
+      this.songsLoading = true;
+      const cache: Track[] = await Store.get().loadSongsCache();
+      if (!this.alive || gen !== this.songsGen) {
+        return;
+      }
       if (cache.length > 0) {
-        // 先占住加载态：这段 await 期间用户点刷新不能重入，否则两次对账互踩
-        this.songsLoading = true;
         let total: number = 0;
         try {
           total = await Store.get().getScanCount();
